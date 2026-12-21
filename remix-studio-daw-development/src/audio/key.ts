@@ -6,6 +6,8 @@ const MIN_FREQUENCY = 45;
 const MAX_FREQUENCY = 5000;
 const MIN_NOTE = 28;
 const MAX_NOTE = 100;
+const KEY_WINDOW_SECONDS = 8;
+const KEY_WINDOW_STEP_SECONDS = 4;
 
 const NOTE_NAMES = [
   "C", "C♯", "D", "E♭", "E", "F",
@@ -23,11 +25,21 @@ const PROFILES = {
   ],
 };
 
+type KeyMode = "major" | "minor";
+
 type KeyCandidate = {
   key: string;
   score: number;
   profile: number;
   modeEvidence: number;
+  bassRoot: number;
+};
+
+type KeyFrame = {
+  time: number;
+  chroma: Float64Array;
+  bass: Float64Array;
+  rms: number;
 };
 
 export type KeyDetection = {
@@ -35,11 +47,11 @@ export type KeyDetection = {
   confidence: number;
   margin: number;
   frames: number;
+  changes: string;
 };
 
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
-}
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
 
 function mean(values: Float64Array) {
   let total = 0;
@@ -119,39 +131,155 @@ function analyzeChannel(
 }
 
 function correlation(
-  a: Float64Array,
-  b: readonly number[],
+  chroma: Float64Array,
+  profile: readonly number[],
   tonic: number,
 ) {
-  const averageA = mean(a);
-  let averageB = 0;
-  for (const value of b) averageB += value;
-  averageB /= b.length;
+  const averageChroma = mean(chroma);
+  let averageProfile = 0;
+  for (const value of profile) averageProfile += value;
+  averageProfile /= profile.length;
 
   let dot = 0;
-  let energyA = 0;
-  let energyB = 0;
+  let energyChroma = 0;
+  let energyProfile = 0;
 
-  for (let i = 0; i < 12; i++) {
-    // Rotate the key profile to the candidate tonic.
-    const x = a[(tonic + i) % 12] - averageA;
-    const y = b[i] - averageB;
+  for (let degree = 0; degree < 12; degree++) {
+    const x = chroma[(tonic + degree) % 12] - averageChroma;
+    const y = profile[degree] - averageProfile;
     dot += x * y;
-    energyA += x * x;
-    energyB += y * y;
+    energyChroma += x * x;
+    energyProfile += y * y;
   }
 
-  return energyA > 0 && energyB > 0
-    ? dot / Math.sqrt(energyA * energyB)
+  return energyChroma > 0 && energyProfile > 0
+    ? dot / Math.sqrt(energyChroma * energyProfile)
     : 0;
 }
 
+function scoreKeys(chroma: Float64Array, bass: Float64Array) {
+  const maxChroma = Math.max(...chroma);
+  const maxBass = Math.max(...bass);
+  const candidates: KeyCandidate[] = [];
+
+  for (let tonic = 0; tonic < 12; tonic++) {
+    for (const mode of ["major", "minor"] as const) {
+      const profileScore = correlation(chroma, PROFILES[mode], tonic);
+      const majorThird = chroma[(tonic + 4) % 12];
+      const minorThird = chroma[(tonic + 3) % 12];
+      const thirdTotal = majorThird + minorThird + 1e-9;
+      const majorMinorEvidence = (majorThird - minorThird) / thirdTotal;
+      const modeEvidence =
+        mode === "major" ? majorMinorEvidence : -majorMinorEvidence;
+      const bassRoot = maxBass > 1e-9 ? bass[tonic] / maxBass : 0;
+      const rootProminence =
+        maxChroma > 1e-9 ? chroma[tonic] / maxChroma : 0;
+
+      // Profile fit, third quality, bass root and tonic prominence are
+      // separate clues. Bass evidence helps resolve relative major/minor.
+      const score =
+        0.52 * profileScore +
+        0.20 * modeEvidence +
+        0.18 * bassRoot +
+        0.10 * rootProminence;
+
+      candidates.push({
+        key: NOTE_NAMES[tonic] + " " + mode,
+        score,
+        profile: profileScore,
+        modeEvidence,
+        bassRoot,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates;
+}
+
+function analyzeWindow(frames: KeyFrame[]) {
+  const maxRms = Math.max(...frames.map((frame) => frame.rms));
+  if (maxRms <= 1e-8) return null;
+
+  const chroma = new Float64Array(12);
+  const bass = new Float64Array(12);
+  let totalWeight = 0;
+  let usedFrames = 0;
+
+  for (const frame of frames) {
+    if (frame.rms < maxRms * 0.05) continue;
+
+    // A square-root level weight prevents quiet gaps from dominating,
+    // without letting the loudest transient own the entire window.
+    const weight = Math.sqrt(clamp(frame.rms / maxRms, 0.05, 1));
+    for (let pitch = 0; pitch < 12; pitch++) {
+      chroma[pitch] += frame.chroma[pitch] * weight;
+      bass[pitch] += frame.bass[pitch] * weight;
+    }
+    totalWeight += weight;
+    usedFrames++;
+  }
+
+  if (usedFrames < 3 || totalWeight <= 0) return null;
+
+  for (let pitch = 0; pitch < 12; pitch++) {
+    chroma[pitch] /= totalWeight;
+    bass[pitch] /= totalWeight;
+  }
+
+  const chromaTotal = chroma.reduce((sum, value) => sum + value, 0);
+  const bassTotal = bass.reduce((sum, value) => sum + value, 0);
+  if (chromaTotal <= 1e-9) return null;
+
+  for (let pitch = 0; pitch < 12; pitch++) {
+    chroma[pitch] /= chromaTotal;
+    if (bassTotal > 1e-9) bass[pitch] /= bassTotal;
+  }
+
+  const contrast = standardDeviation(chroma);
+  const maxPitch = Math.max(...chroma);
+  const activePitchClasses = chroma.filter(
+    (value) => value >= maxPitch * 0.08,
+  ).length;
+
+  if (contrast < 0.012 || activePitchClasses < 3) return null;
+
+  const candidates = scoreKeys(chroma, bass);
+  const best = candidates[0];
+  const runnerUp = candidates[1];
+  const margin = Math.max(0, best.score - runnerUp.score);
+
+  const profileQuality = clamp((best.profile - 0.05) / 0.75, 0, 1);
+  const marginQuality = clamp(margin / 0.18, 0, 1);
+  const modeQuality = clamp(Math.abs(best.modeEvidence), 0, 1);
+  const bassQuality = clamp(best.bassRoot, 0, 1);
+  const confidence = clamp(
+    0.30 * profileQuality +
+      0.30 * marginQuality +
+      0.22 * modeQuality +
+      0.18 * bassQuality,
+    0,
+    1,
+  );
+
+  if (best.profile < 0.08 || (margin < 0.008 && confidence < 0.2))
+    return null;
+
+  return {
+    key: best.key,
+    confidence,
+    margin,
+    profile: best.profile,
+    frames: usedFrames,
+  };
+}
+
 /**
- * Estimates musical key from a complete, rendered stereo signal.
+ * Detects the dominant musical key across overlapping time windows.
+ * Local windows preserve key changes instead of averaging different
+ * sections into a misleading global chroma vector.
  *
- * The detector combines windowed FFT chroma, octave-aware note weighting,
- * bass-root evidence, major/minor third evidence and Krumhansl key profiles.
- * Confidence is a calibrated score margin, not a statistical probability.
+ * Confidence is an evidence score, not a statistical probability.
  */
 export function detectKey(
   left: Float32Array,
@@ -164,22 +292,20 @@ export function detectKey(
     confidence: 0,
     margin: 0,
     frames: 0,
+    changes: "",
   };
 
   if (
     !Number.isFinite(sampleRate) ||
     sampleRate < 8000 ||
+    sampleRate > 192000 ||
     length < sampleRate * MIN_DURATION_SECONDS ||
     length < FFT_SIZE
   ) {
     return empty;
   }
 
-  const availableFrames =
-    Math.floor((length - FFT_SIZE) / (FFT_SIZE / 2)) + 1;
-  const frameCount = Math.min(MAX_FRAMES, availableFrames);
-  if (frameCount < 3) return empty;
-
+  const duration = length / sampleRate;
   const window = new Float64Array(FFT_SIZE);
   for (let i = 0; i < FFT_SIZE; i++)
     window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1));
@@ -191,20 +317,19 @@ export function detectKey(
   const leftPower = new Float64Array(HALF_SIZE + 1);
   const rightPower = new Float64Array(HALF_SIZE + 1);
 
-  const frames: {
-    chroma: Float64Array;
-    bass: Float64Array;
-    rms: number;
-  }[] = [];
+  const availableFrames =
+    Math.floor((length - FFT_SIZE) / (FFT_SIZE / 2)) + 1;
+  const frameCount = Math.min(MAX_FRAMES, availableFrames);
+  if (frameCount < 3) return empty;
 
+  const frames: KeyFrame[] = [];
   let maxRms = 0;
-  const maxStart = length - FFT_SIZE;
 
   for (let frame = 0; frame < frameCount; frame++) {
     const start =
       frameCount === 1
         ? 0
-        : Math.round((frame * maxStart) / (frameCount - 1));
+        : Math.round((frame * (length - FFT_SIZE)) / (frameCount - 1));
 
     let square = 0;
     for (let i = 0; i < FFT_SIZE; i++) {
@@ -215,20 +340,10 @@ export function detectKey(
     maxRms = Math.max(maxRms, rms);
 
     analyzeChannel(
-      left,
-      start,
-      window,
-      leftReal,
-      leftImag,
-      leftPower,
+      left, start, window, leftReal, leftImag, leftPower,
     );
     analyzeChannel(
-      right,
-      start,
-      window,
-      rightReal,
-      rightImag,
-      rightPower,
+      right, start, window, rightReal, rightImag, rightPower,
     );
 
     const noteEnergy = new Float64Array(MAX_NOTE + 1);
@@ -243,16 +358,16 @@ export function detectKey(
       const note = Math.round(midi);
       if (note < MIN_NOTE || note > MAX_NOTE) continue;
 
-      const distance = Math.abs(midi - note);
-      if (distance >= 0.5) continue;
+      const cents = Math.abs(midi - note) * 100;
+      if (cents > 48) continue;
 
-      const weight = 1 - distance * 2;
+      const tuningWeight = 1 - cents / 50;
       const magnitude = Math.sqrt(
         (leftPower[bin] + rightPower[bin]) * 0.5,
       );
 
-      noteEnergy[note] += magnitude * weight;
-      noteWeight[note] += weight;
+      noteEnergy[note] += magnitude * tuningWeight;
+      noteWeight[note] += tuningWeight;
     }
 
     const chroma = new Float64Array(12);
@@ -264,130 +379,119 @@ export function detectKey(
       const energy = noteEnergy[note] / noteWeight[note];
       const octaveWeight = note < 55 ? 1.25 : note > 80 ? 0.85 : 1;
       chroma[note % 12] += energy * octaveWeight;
-
       if (note <= 52) bass[note % 12] += energy;
     }
 
-    let chromaTotal = 0;
-    let bassTotal = 0;
-    for (let i = 0; i < 12; i++) {
-      chromaTotal += chroma[i];
-      bassTotal += bass[i];
-    }
-
+    const chromaTotal = chroma.reduce((sum, value) => sum + value, 0);
+    const bassTotal = bass.reduce((sum, value) => sum + value, 0);
     if (chromaTotal <= 1e-12) continue;
 
-    for (let i = 0; i < 12; i++) {
-      chroma[i] /= chromaTotal;
-      if (bassTotal > 1e-12) bass[i] /= bassTotal;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      chroma[pitch] /= chromaTotal;
+      if (bassTotal > 1e-12) bass[pitch] /= bassTotal;
     }
 
-    frames.push({ chroma, bass, rms });
+    frames.push({
+      time: start / sampleRate,
+      chroma,
+      bass,
+      rms,
+    });
   }
 
   if (frames.length < 3 || maxRms <= 1e-8) return empty;
 
-  const chroma = new Float64Array(12);
-  const bass = new Float64Array(12);
-  let usedFrames = 0;
+  const windowSeconds = Math.min(KEY_WINDOW_SECONDS, duration);
+  const stepSeconds = Math.min(KEY_WINDOW_STEP_SECONDS, windowSeconds / 2);
+  const finalStart = Math.max(0, duration - windowSeconds);
+  const segmentCount = Math.max(
+    1,
+    Math.ceil(finalStart / stepSeconds) + 1,
+  );
 
-  // Ignore near-silent sections so pauses do not influence the key.
-  for (const frame of frames) {
-    if (frame.rms < maxRms * 0.05) continue;
+  const windows: {
+    key: string;
+    confidence: number;
+    margin: number;
+    profile: number;
+    frames: number;
+    duration: number;
+  }[] = [];
 
-    for (let i = 0; i < 12; i++) {
-      chroma[i] += frame.chroma[i];
-      bass[i] += frame.bass[i];
-    }
-    usedFrames++;
+  for (let i = 0; i < segmentCount; i++) {
+    const start = Math.min(i * stepSeconds, finalStart);
+    const end = Math.min(duration, start + windowSeconds);
+    const selected = frames.filter(
+      (frame) => frame.time >= start && frame.time < end,
+    );
+    if (selected.length < 3) continue;
+
+    const result = analyzeWindow(selected);
+    if (!result) continue;
+
+    windows.push({
+      ...result,
+      duration: end - start,
+    });
   }
 
-  if (usedFrames < 3) return empty;
+  if (!windows.length) return empty;
 
-  let chromaTotal = 0;
-  let bassTotal = 0;
-  for (let i = 0; i < 12; i++) {
-    chroma[i] /= usedFrames;
-    bass[i] /= usedFrames;
-    chromaTotal += chroma[i];
-    bassTotal += bass[i];
+  // Vote across sections. Overlapping windows make the dominant key robust
+  // to a short outro, breakdown, or isolated harmonic change.
+  const support = new Map<string, number>();
+  let totalSupport = 0;
+  let confidenceTotal = 0;
+  let marginTotal = 0;
+  let frameTotal = 0;
+
+  for (const segment of windows) {
+    const quality =
+      0.25 +
+      0.75 * segment.confidence;
+    const fit = clamp((segment.profile + 0.1) / 0.8, 0, 1);
+    const weight = segment.duration * quality * (0.5 + 0.5 * fit);
+
+    support.set(
+      segment.key,
+      (support.get(segment.key) || 0) + weight,
+    );
+    totalSupport += weight;
+    confidenceTotal += segment.confidence * weight;
+    marginTotal += segment.margin * weight;
+    frameTotal += segment.frames;
   }
 
-  if (chromaTotal <= 1e-12) return empty;
+  const ranked = [...support.entries()].sort((a, b) => b[1] - a[1]);
+  const [dominantKey, dominantWeight] = ranked[0];
+  const dominantShare = totalSupport > 0
+    ? dominantWeight / totalSupport
+    : 0;
 
-  for (let i = 0; i < 12; i++) {
-    chroma[i] /= chromaTotal;
-    if (bassTotal > 1e-12) bass[i] /= bassTotal;
-  }
+  if (dominantShare < 0.30) return empty;
 
-  const contrast = standardDeviation(chroma);
-  const maximum = Math.max(...chroma);
-  const activePitchClasses = chroma.filter(
-    (value) => value >= maximum * 0.08,
-  ).length;
+  const changes = ranked
+    .slice(1)
+    .filter(([, weight]) => totalSupport > 0 && weight / totalSupport >= 0.10)
+    .slice(0, 3)
+    .map(([key, weight]) =>
+      `${key} (${Math.round((weight / totalSupport) * 100)}%)`,
+    )
+    .join(", ");
 
-  // A single sustained note or broadband noise cannot establish a musical key.
-  if (contrast < 0.015 || activePitchClasses < 3) return empty;
-
-  const candidates: KeyCandidate[] = [];
-
-  for (let tonic = 0; tonic < 12; tonic++) {
-    for (const mode of ["major", "minor"] as const) {
-      const profile = PROFILES[mode];
-      const profileScore = correlation(chroma, profile, tonic);
-
-      // A minor/major third is the strongest direct clue separating modes.
-      const majorThird = chroma[(tonic + 4) % 12];
-      const minorThird = chroma[(tonic + 3) % 12];
-      const thirdTotal = majorThird + minorThird + 1e-9;
-      const intervalEvidence = (majorThird - minorThird) / thirdTotal;
-      const modeEvidence =
-        mode === "major" ? intervalEvidence : -intervalEvidence;
-
-      const tonicBass = bassTotal > 1e-12 ? bass[tonic] : 0.0;
-      const third = (tonic + (mode === "major" ? 4 : 3)) % 12;
-      const fifth = (tonic + 7) % 12;
-      const triadSupport =
-        chroma[tonic] + 0.75 * chroma[third] + 0.35 * chroma[fifth];
-
-      const score =
-        0.68 * profileScore +
-        0.22 * modeEvidence +
-        0.07 * tonicBass +
-        0.03 * triadSupport;
-
-      candidates.push({
-        key: NOTE_NAMES[tonic] + " " + mode,
-        score,
-        profile: profileScore,
-        modeEvidence,
-      });
-    }
-  }
-
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-  const runnerUp = candidates[1];
-  const margin = Math.max(0, best.score - runnerUp.score);
-
-  const marginQuality = clamp((margin - 0.025) / 0.25, 0, 1);
-  const profileQuality = clamp((best.profile - 0.1) / 0.7, 0, 1);
-  const modeQuality = clamp(Math.abs(best.modeEvidence), 0, 1);
-  const tonalQuality = clamp((contrast - 0.015) / 0.1, 0, 1);
-  const coverageQuality = clamp((activePitchClasses - 2) / 4, 0, 1);
-
-  // This percentage is a bounded evidence score, not a probability.
-  const confidence =
-    0.38 * marginQuality +
-    0.25 * profileQuality +
-    0.2 * modeQuality +
-    0.1 * tonalQuality +
-    0.07 * coverageQuality;
+  const averageConfidence =
+    totalSupport > 0 ? confidenceTotal / totalSupport : 0;
+  const confidence = clamp(
+    0.55 * averageConfidence + 0.45 * dominantShare,
+    0,
+    1,
+  );
 
   return {
-    key: best.key,
-    confidence: clamp(confidence, 0, 1),
-    margin,
-    frames: usedFrames,
+    key: dominantKey,
+    confidence,
+    margin: totalSupport > 0 ? marginTotal / totalSupport : 0,
+    frames: frameTotal,
+    changes,
   };
 }
