@@ -113,7 +113,15 @@ try {
 
   // A track with a long E-flat-minor body and two shorter key changes.
   // The dominant-key result should not be hijacked by the outro.
-  const mainBody = makeProgression(3, "minor", 44100, 48);
+  const mainLoop = makeProgression(3, "minor", 44100, 12);
+  const mainBodyLeft = new Float32Array(mainLoop.left.length * 4);
+  const mainBodyRight = new Float32Array(mainLoop.right.length * 4);
+  for (let repeat = 0; repeat < 4; repeat++) {
+    const offset = repeat * mainLoop.left.length;
+    mainBodyLeft.set(mainLoop.left, offset);
+    mainBodyRight.set(mainLoop.right, offset);
+  }
+  const mainBody = { left: mainBodyLeft, right: mainBodyRight };
   const firstOutro = makeProgression(6, "major", 44100, 8);
   const finalOutro = makeProgression(0, "minor", 44100, 8);
   const mixedLeft = new Float32Array(
