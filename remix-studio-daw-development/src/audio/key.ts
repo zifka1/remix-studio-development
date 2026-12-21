@@ -379,7 +379,9 @@ export function detectKey(
       const energy = noteEnergy[note] / noteWeight[note];
       const octaveWeight = note < 55 ? 1.25 : note > 80 ? 0.85 : 1;
       chroma[note % 12] += energy * octaveWeight;
-      if (note <= 52) bass[note % 12] += energy;
+      // Keep the same bass register for every pitch class.
+      // MIDI 59 (B3) includes the upper bass octave for all 12 roots.
+      if (note <= 59) bass[note % 12] += energy;
     }
 
     const chromaTotal = chroma.reduce((sum, value) => sum + value, 0);
