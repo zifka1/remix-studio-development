@@ -371,7 +371,14 @@ export function Tools({
   close: () => void;
 }) {
   const [a, h] = p.selection.length ? p.selection : [0, b.duration];
-  function apply(op: string) {
+  const [fadeIn, setFadeIn] = useState(1);
+  const [fadeOut, setFadeOut] = useState(1);
+  const minFade = 1 / b.sampleRate;
+  const maxFade = Math.max(minFade, h - a);
+  const fadeInValue = clamp(fadeIn, minFade, maxFade);
+  const fadeOutValue = clamp(fadeOut, minFade, maxFade);
+
+  function apply(op: string, duration?: number) {
     if (h - a < 1 / b.sampleRate) return;
     const marks = p.marks.flatMap((m) => {
       if (op === "Crop")
@@ -386,7 +393,14 @@ export function Tools({
       ];
     });
     e.reset();
-    update({ edits: [...p.edits, { op, a, b: h }], selection: [], marks }, op);
+    update({
+      edits: [
+        ...p.edits,
+        { op, a, b: h, ...(duration === undefined ? {} : { duration }) },
+      ],
+      selection: [],
+      marks,
+    }, op);
     close();
   }
   return (
@@ -413,15 +427,16 @@ export function Tools({
         />
       </div>
       <div className="line wrap">
-        {["Crop", "Delete", "Reverse", "Fade in", "Fade out"].map((op) => (
-          <button
-            className="btn"
-            key={op}
-            disabled={
-              ["Crop", "Delete"].includes(op) && h - a >= b.duration - 0.00001
-            }
-            onClick={() => apply(op)}
-          >
+        <button
+          className="btn"
+          disabled={h - a >= b.duration - 0.00001}
+          onClick={() => apply("Crop")}
+          title="Keep only the selected section"
+        >
+          Trim to Selection
+        </button>
+        {["Delete", "Reverse"].map((op) => (
+          <button className="btn" key={op} onClick={() => apply(op)}>
             {op}
           </button>
         ))}
@@ -436,6 +451,53 @@ export function Tools({
         >
           Loop selection
         </button>
+      </div>
+      <div className="form">
+        <strong>Fade duration · seconds</strong>
+        <div className="line wrap">
+          <label className="row">
+            Fade In (s)
+            <Numeric
+              label="Fade In duration in seconds"
+              min={minFade}
+              max={maxFade}
+              step={0.001}
+              value={fadeInValue}
+              change={setFadeIn}
+            />
+          </label>
+          <label className="row">
+            Fade Out (s)
+            <Numeric
+              label="Fade Out duration in seconds"
+              min={minFade}
+              max={maxFade}
+              step={0.001}
+              value={fadeOutValue}
+              change={setFadeOut}
+            />
+          </label>
+        </div>
+        <div className="line wrap">
+          <button
+            className="btn"
+            disabled={h - a < minFade}
+            onClick={() => apply("Fade in", fadeInValue)}
+          >
+            Apply Fade In
+          </button>
+          <button
+            className="btn"
+            disabled={h - a < minFade}
+            onClick={() => apply("Fade out", fadeOutValue)}
+          >
+            Apply Fade Out
+          </button>
+        </div>
+        <p>
+          Fade In starts at the selection start. Fade Out ends at the selection
+          end. Without a selection, both apply to the full track.
+        </p>
       </div>
       <button
         className="btn"
