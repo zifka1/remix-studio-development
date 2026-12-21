@@ -12,9 +12,9 @@ const noteNames = [
 ];
 
 function makeProgression(
-  tonic: number,
-  mode: "major" | "minor",
-  sampleRate: number,
+  tonic,
+  mode,
+  sampleRate,
   seconds = 10,
   antiPhase = false,
 ) {
