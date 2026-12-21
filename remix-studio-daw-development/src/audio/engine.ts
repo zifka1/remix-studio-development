@@ -1,3 +1,4 @@
+
 import { Graph, init, structure } from "./graph";
 import { Chain, clamp, timing, clean, Values } from "./model";
 
@@ -63,6 +64,7 @@ export class Engine {
   raw?: AudioBuffer;
   timer = 0;
   volume = 0.8;
+
   private running = false;
   ready = false;
   private onTransport = () => {};
@@ -74,6 +76,13 @@ export class Engine {
   private lastPositionUpdate = 0;
   private elapsedOffset = 0;
   private bufferQueue: Promise<void> = Promise.resolve();
+
+  // Graph crossfade state.
+  private graphBus?: GainNode;
+  private previousGraph?: Graph;
+  private previousGraphBus?: GainNode;
+  private graphFadeTimer?: ReturnType<typeof setTimeout>;
+
   private reportError: (message: string) => void = (message) =>
     console.error(message);
 
@@ -133,6 +142,38 @@ export class Engine {
     this.connectedGraph = undefined;
   }
 
+  /**
+   * Finish an in-progress graph transition immediately.
+   * The current graph becomes the only active graph.
+   */
+  private finishGraphTransition() {
+    if (this.graphFadeTimer !== undefined) {
+      clearTimeout(this.graphFadeTimer);
+      this.graphFadeTimer = undefined;
+    }
+
+    if (this.ctx && this.graphBus) {
+      const now = this.ctx.currentTime;
+
+      this.graphBus.gain.cancelScheduledValues(now);
+      this.graphBus.gain.setValueAtTime(1, now);
+    }
+
+    this.previousGraph?.dispose();
+    this.previousGraphBus?.disconnect();
+
+    this.previousGraph = undefined;
+    this.previousGraphBus = undefined;
+  }
+
+  private connectGraphOutput(graph: Graph, bus: GainNode) {
+    if (!this.monitor || !this.split) return;
+
+    graph.output.connect(bus);
+    bus.connect(this.monitor);
+    bus.connect(this.split);
+  }
+
   private async resampleForContext(
     input: AudioBuffer,
     targetRate: number,
@@ -140,6 +181,7 @@ export class Engine {
     if (input.sampleRate === targetRate) return input;
 
     const length = Math.ceil(input.duration * targetRate);
+
     if (!Number.isSafeInteger(length) || length < 1 || length > 55_000_000) {
       throw Error(
         "Audio is too large to prepare for this device's audio sample rate.",
@@ -151,10 +193,12 @@ export class Engine {
       length,
       targetRate,
     );
+
     const source = offline.createBufferSource();
     source.buffer = input;
     source.connect(offline.destination);
     source.start(0);
+
     return offline.startRendering();
   }
 
@@ -201,8 +245,7 @@ export class Engine {
     this.started = this.ctx.currentTime;
     this.speed = p.Speed;
 
-    // Signalsmith's scheduler continues from the current input position.
-    // Omitting "input" prevents a seek or restart when the rate changes.
+    // Update stretch parameters without restarting playback.
     void this.stretchNode
       .schedule({
         rate: p.Speed,
@@ -220,6 +263,7 @@ export class Engine {
 
   elapsed() {
     if (!this.playing || !this.ctx) return this.elapsedOffset;
+
     return (
       this.elapsedOffset + Math.max(0, this.ctx.currentTime - this.started)
     );
@@ -254,17 +298,20 @@ export class Engine {
   async start() {
     if (!this.ctx) {
       const c = (this.ctx = new AudioContext());
+
       this.monitor = c.createGain();
       this.monitor.gain.value = this.volume;
       this.monitor.connect(c.destination);
 
       const split = c.createChannelSplitter(2);
+
       this.meters = [0, 1].map((i) => {
         const n = c.createAnalyser();
         n.fftSize = 4096;
         split.connect(n, i);
         return n;
       });
+
       this.split = split;
     }
 
@@ -274,6 +321,7 @@ export class Engine {
 
   setVolume(v: number) {
     this.volume = v;
+
     if (this.monitor) {
       this.monitor.gain.setTargetAtTime(
         v,
@@ -288,6 +336,7 @@ export class Engine {
 
     if (this.playing && this.ctx) {
       const updateAge = this.ctx.currentTime - this.lastPositionUpdate;
+
       if (updateAge <= 0.12) {
         t = this.liveInputTime;
       } else {
@@ -364,11 +413,13 @@ export class Engine {
     }
 
     const p = timing(this.state);
+
     this.speed = p.Speed;
     this.liveInputTime = this.offset;
     this.lastPositionUpdate = this.ctx.currentTime;
 
     const output = this.ctx.currentTime + Math.max(0.025, this.stretchLatency);
+
     this.started = output;
     this.playing = true;
 
@@ -395,7 +446,7 @@ export class Engine {
     status: (msg: string) => void,
     error: (msg: string) => void,
   ) {
-    if (!this.ctx || !this.monitor) return;
+    if (!this.ctx || !this.monitor || !this.split) return;
 
     this.reportError = error;
 
@@ -406,27 +457,70 @@ export class Engine {
 
     this.state = s;
 
-    // A parameter change must not stop playback. Only a new source buffer or
-    // an actual effect-topology change needs the graph to be rebuilt.
-    if ((rawChanged || rebuild) && this.playing) {
+    // Loading a different source still requires stopping and preparing it.
+    // Changing the effect graph no longer stops playback.
+    if (rawChanged && this.playing) {
       this.pause();
     }
 
     if (rebuild) {
-      if (this.stretchNode && this.connectedGraph) {
-        try {
-          this.stretchNode.disconnect(this.connectedGraph.input);
-        } catch {
-          // The graph may already be disposed.
-        }
-        this.connectedGraph = undefined;
-      }
+      // Complete any previous crossfade before starting another one.
+      this.finishGraphTransition();
 
-      this.graph?.dispose();
-      this.graph = new Graph(this.ctx, s);
-      this.graph.output.connect(this.monitor);
-      this.graph.output.connect(this.split!);
-      this.connectStretch();
+      const previous = this.graph;
+      const previousBus = this.graphBus;
+
+      const next = new Graph(this.ctx, s);
+      const nextBus = this.ctx.createGain();
+
+      this.connectGraphOutput(next, nextBus);
+
+      if (
+        this.playing &&
+        this.stretchNode &&
+        previous &&
+        previousBus
+      ) {
+        // Feed the same live audio into both graphs during the transition.
+        // Keep the old graph alive until its fade-out has completed.
+        this.stretchNode.connect(next.input);
+        this.connectedGraph = next;
+
+        const now = this.ctx.currentTime;
+        const end = now + 0.05;
+
+        nextBus.gain.setValueAtTime(0, now);
+        nextBus.gain.linearRampToValueAtTime(1, end);
+
+        previousBus.gain.cancelScheduledValues(now);
+        previousBus.gain.setValueAtTime(previousBus.gain.value, now);
+        previousBus.gain.linearRampToValueAtTime(0, end);
+
+        this.previousGraph = previous;
+        this.previousGraphBus = previousBus;
+
+        this.graph = next;
+        this.graphBus = nextBus;
+
+        this.graphFadeTimer = setTimeout(() => {
+          this.previousGraph?.dispose();
+          this.previousGraphBus?.disconnect();
+
+          this.previousGraph = undefined;
+          this.previousGraphBus = undefined;
+          this.graphFadeTimer = undefined;
+        }, 70);
+      } else {
+        // No active playback: replace the graph immediately.
+        if (previous) previous.dispose();
+        previousBus?.disconnect();
+
+        this.graph = next;
+        this.graphBus = nextBus;
+
+        this.connectedGraph = undefined;
+        this.connectStretch();
+      }
     } else {
       this.graph?.update(s, !this.playing);
     }
@@ -436,14 +530,12 @@ export class Engine {
     if (!rawChanged) {
       if (timeChanged && this.ready && this.stretchNode && this.playing) {
         this.applyTiming(timing(s));
-      } else if (rebuild && resume && this.ready) {
-        this.play();
       }
+
       return;
     }
 
-    // Preparing audio is now needed only when a new/edited source buffer is
-    // loaded. Speed and pitch changes are applied to the live worklet.
+    // Preparing audio is needed only when a new/edited source is loaded.
     this.resumePending = resume;
     this.raw = raw;
     this.buffer = raw;
@@ -452,6 +544,7 @@ export class Engine {
     this.liveInputTime = this.offset;
 
     const id = ++this.revision;
+
     clearTimeout(this.timer);
     status("Preparing audio…");
 
@@ -461,6 +554,7 @@ export class Engine {
       if (id !== this.revision || !this.ctx) return;
 
       const prepared = await this.resampleForContext(raw, this.ctx.sampleRate);
+
       if (id !== this.revision || !this.ctx) return;
 
       const factory = (
@@ -496,6 +590,7 @@ export class Engine {
           node.disconnect();
           node.port.close();
         }
+
         return;
       }
 
@@ -503,6 +598,7 @@ export class Engine {
         { length: prepared.numberOfChannels },
         (_, i) => prepared.getChannelData(i).slice(),
       );
+
       const transfer = channels.map(
         (channel) => channel.buffer as ArrayBuffer,
       );
@@ -515,6 +611,7 @@ export class Engine {
           node.disconnect();
           node.port.close();
         }
+
         return;
       }
 
@@ -524,6 +621,7 @@ export class Engine {
       this.ready = true;
       this.speed = timing(this.state).Speed;
       this.resumePending = false;
+
       status("");
 
       if (resume) this.play();
@@ -539,6 +637,7 @@ export class Engine {
       this.buffer = undefined;
       this.ready = false;
       this.resumePending = false;
+
       status("");
       error("Could not prepare real-time audio: " + String(e));
     });
@@ -546,16 +645,24 @@ export class Engine {
 
   clear() {
     this.resumePending = false;
+
     this.pause();
+
     this.offset = 0;
     this.liveInputTime = 0;
     this.elapsedOffset = 0;
 
+    this.finishGraphTransition();
     this.releaseStretchNode();
+
     this.raw = this.buffer = undefined;
 
     this.graph?.dispose();
+    this.graphBus?.disconnect();
+
     this.graph = undefined;
+    this.graphBus = undefined;
+    this.connectedGraph = undefined;
 
     this.revision++;
     clearTimeout(this.timer);
@@ -569,27 +676,37 @@ export class Engine {
 export async function decode(file: File) {
   if (!/\.(mp3|wav|flac|m4a|aac|ogg|opus)$/i.test(file.name))
     throw Error("Unsupported file format. Choose an audio file.");
+
   if (file.size > 300e6)
     throw Error("File exceeds the 300 MB local import limit.");
+
   const { parseBlob } = await import("music-metadata");
+
   let metadata;
+
   try {
     metadata = await parseBlob(file);
   } catch (e) {
     console.warn("Cannot read embedded tags", e);
   }
+
   const rate = metadata?.format.sampleRate || 48000;
+
   if ((metadata?.format.duration || 0) * rate > 55000000)
     throw Error(
       "Recording exceeds the local PCM memory budget. Choose a shorter recording.",
     );
+
   const b = await new OfflineAudioContext(2, 1, rate).decodeAudioData(
     await file.arrayBuffer(),
   );
+
   if (!b.length || b.numberOfChannels > 2)
     throw Error("Only mono and stereo files are supported.");
-  const m = metadata?.common,
-    pic = m?.picture?.[0];
+
+  const m = metadata?.common;
+  const pic = m?.picture?.[0];
+
   const tags = {
     Title: m?.title || "",
     Artist: m?.artist || "",
@@ -603,6 +720,7 @@ export async function decode(file: File) {
     Comment: m?.comments?.[0]?.text || "",
     Copyright: m?.copyright || "",
   };
+
   return {
     b,
     tags,
