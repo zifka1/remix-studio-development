@@ -7,6 +7,7 @@ on:
       - feature/pro-clipper
       - feature/loudness-bs1770
       - feature/key-detection-v2
+      - feature/key-detection-v3
   pull_request:
     branches:
       - main
