@@ -171,24 +171,28 @@ function scoreKeys(chroma: Float64Array, bass: Float64Array) {
       const majorMinorEvidence = (majorThird - minorThird) / thirdTotal;
       const modeEvidence =
         mode === "major" ? majorMinorEvidence : -majorMinorEvidence;
-      const bassRoot = maxBass > 1e-9 ? bass[tonic] / maxBass : 0;
-      const rootProminence =
-        maxChroma > 1e-9 ? chroma[tonic] / maxChroma : 0;
+      const tonicBass = maxBass > 1e-9 ? bass[tonic] : 0;
+      const third = (tonic + (mode === "major" ? 4 : 3)) % 12;
+      const fifth = (tonic + 7) % 12;
+      const triadSupport =
+        chroma[tonic] +
+        0.75 * chroma[third] +
+        0.35 * chroma[fifth];
 
-      // Profile fit, third quality, bass root and tonic prominence are
-      // separate clues. Bass evidence helps resolve relative major/minor.
+      // Keep the candidate formula validated by the V2 regression suite.
+      // V3 changes the temporal aggregation, not these key-profile weights.
       const score =
-        0.42 * profileScore +
-        0.36 * modeEvidence +
-        0.14 * bassRoot +
-        0.08 * rootProminence;
+        0.68 * profileScore +
+        0.22 * modeEvidence +
+        0.07 * tonicBass +
+        0.03 * triadSupport;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
         score,
         profile: profileScore,
         modeEvidence,
-        bassRoot,
+        bassRoot: tonicBass,
       });
     }
   }
