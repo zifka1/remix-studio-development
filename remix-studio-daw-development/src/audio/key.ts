@@ -6,8 +6,8 @@ const MIN_FREQUENCY = 45;
 const MAX_FREQUENCY = 5000;
 const MIN_NOTE = 28;
 const MAX_NOTE = 100;
-const KEY_WINDOW_SECONDS = 8;
-const KEY_WINDOW_STEP_SECONDS = 4;
+const KEY_WINDOW_SECONDS = 12;
+const KEY_WINDOW_STEP_SECONDS = 6;
 
 const NOTE_NAMES = [
   "C", "C♯", "D", "E♭", "E", "F",
