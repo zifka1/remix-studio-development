@@ -38,6 +38,7 @@ type StretchFactory = (
 
 function timingKey(chain: Chain) {
   const p = timing(chain);
+
   return JSON.stringify([
     p.Speed,
     p.Pitch,
@@ -88,6 +89,7 @@ export class Engine {
 
   subscribe(onChange: () => void) {
     this.onTransport = onChange;
+
     return () => {
       this.onTransport = () => {};
     };
@@ -104,15 +106,33 @@ export class Engine {
     }
   }
 
+  /**
+   * Disconnect the stretch node from one specific graph.
+   * This is important when two graphs are temporarily connected
+   * during a crossfade.
+   */
+  private disconnectStretchFrom(
+    graph?: Graph,
+    node = this.stretchNode,
+  ) {
+    if (!graph || !node) return;
+
+    try {
+      node.disconnect(graph.input);
+    } catch {
+      // The connection may already have been removed.
+    }
+
+    if (this.connectedGraph === graph) {
+      this.connectedGraph = undefined;
+    }
+  }
+
   private connectStretch(node = this.stretchNode) {
     if (!node || !this.graph || this.connectedGraph === this.graph) return;
 
     if (this.connectedGraph) {
-      try {
-        node.disconnect(this.connectedGraph.input);
-      } catch {
-        // The previous graph may already have been disposed.
-      }
+      this.disconnectStretchFrom(this.connectedGraph, node);
     }
 
     node.connect(this.graph.input);
@@ -121,17 +141,15 @@ export class Engine {
 
   private releaseStretchNode() {
     const node = this.stretchNode;
+
     if (!node) return;
 
     if (this.connectedGraph) {
-      try {
-        node.disconnect(this.connectedGraph.input);
-      } catch {
-        // Ignore an already disconnected graph edge.
-      }
+      this.disconnectStretchFrom(this.connectedGraph, node);
     }
 
     try {
+      // Remove every remaining output connection.
       node.disconnect();
       node.port.close();
     } catch {
@@ -143,8 +161,9 @@ export class Engine {
   }
 
   /**
-   * Finish an in-progress graph transition immediately.
-   * The current graph becomes the only active graph.
+   * Complete an active graph transition.
+   * The current graph remains active.
+   * The old graph and its AudioWorklet connection are removed.
    */
   private finishGraphTransition() {
     if (this.graphFadeTimer !== undefined) {
@@ -159,7 +178,11 @@ export class Engine {
       this.graphBus.gain.setValueAtTime(1, now);
     }
 
-    this.previousGraph?.dispose();
+    const oldGraph = this.previousGraph;
+
+    this.disconnectStretchFrom(oldGraph);
+
+    oldGraph?.dispose();
     this.previousGraphBus?.disconnect();
 
     this.previousGraph = undefined;
@@ -245,7 +268,6 @@ export class Engine {
     this.started = this.ctx.currentTime;
     this.speed = p.Speed;
 
-    // Update stretch parameters without restarting playback.
     void this.stretchNode
       .schedule({
         rate: p.Speed,
@@ -376,6 +398,7 @@ export class Engine {
 
   seek(t: number) {
     const wasPlaying = this.playing;
+
     this.pause();
 
     this.offset = clamp(t, 0, this.raw?.duration || 0);
@@ -397,6 +420,7 @@ export class Engine {
     }
 
     if (this.playing) this.pause();
+
     void this.ctx.resume();
 
     const [a, b] = this.region.length
@@ -464,7 +488,7 @@ export class Engine {
     }
 
     if (rebuild) {
-      // Complete any previous crossfade before starting another one.
+      // Finish a previous transition before starting a new one.
       this.finishGraphTransition();
 
       const previous = this.graph;
@@ -481,8 +505,7 @@ export class Engine {
         previous &&
         previousBus
       ) {
-        // Feed the same live audio into both graphs during the transition.
-        // Keep the old graph alive until its fade-out has completed.
+        // Feed the current audio into both graphs during the crossfade.
         this.stretchNode.connect(next.input);
         this.connectedGraph = next;
 
@@ -503,7 +526,12 @@ export class Engine {
         this.graphBus = nextBus;
 
         this.graphFadeTimer = setTimeout(() => {
-          this.previousGraph?.dispose();
+          const oldGraph = this.previousGraph;
+
+          // Critical cleanup: remove the old worklet connection.
+          this.disconnectStretchFrom(oldGraph);
+
+          oldGraph?.dispose();
           this.previousGraphBus?.disconnect();
 
           this.previousGraph = undefined;
@@ -512,7 +540,10 @@ export class Engine {
         }, 70);
       } else {
         // No active playback: replace the graph immediately.
-        if (previous) previous.dispose();
+        // Remove the old worklet connection before disposing the graph.
+        this.disconnectStretchFrom(previous);
+
+        previous?.dispose();
         previousBus?.disconnect();
 
         this.graph = next;
