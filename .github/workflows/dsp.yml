@@ -8,6 +8,7 @@ on:
       - feature/loudness-bs1770
       - feature/key-detection-v2
       - feature/key-detection-v3
+      - feature/key-detection-v4
   pull_request:
     branches:
       - main
