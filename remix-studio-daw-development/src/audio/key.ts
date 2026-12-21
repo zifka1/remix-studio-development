@@ -213,9 +213,9 @@ function analyzeWindow(frames: KeyFrame[]) {
   for (const frame of frames) {
     if (frame.rms < maxRms * 0.05) continue;
 
-    // A square-root level weight prevents quiet gaps from dominating,
-    // without letting the loudest transient own the entire window.
-    const weight = Math.sqrt(clamp(frame.rms / maxRms, 0.05, 1));
+    // Preserve V2 behavior: each active frame contributes equally.
+    // The local RMS gate removes silence without biasing louder chords. 
+    const weight = 1;
     for (let pitch = 0; pitch < 12; pitch++) {
       chroma[pitch] += frame.chroma[pitch] * weight;
       bass[pitch] += frame.bass[pitch] * weight;
@@ -383,9 +383,7 @@ export function detectKey(
       const energy = noteEnergy[note] / noteWeight[note];
       const octaveWeight = note < 55 ? 1.25 : note > 80 ? 0.85 : 1;
       chroma[note % 12] += energy * octaveWeight;
-      // Keep the same bass register for every pitch class.
-      // MIDI 59 (B3) includes the upper bass octave for all 12 roots.
-      if (note <= 59) bass[note % 12] += energy;
+      if (note <= 52) bass[note % 12] += energy;
     }
 
     const chromaTotal = chroma.reduce((sum, value) => sum + value, 0);
