@@ -1,3 +1,4 @@
+
 name: DSP Quality Checks
 
 on:
@@ -40,6 +41,9 @@ jobs:
 
       - name: Run audio DSP tests
         run: npm run test:dsp
+
+      - name: Run BPM detector tests
+        run: node tests/bpm.mjs
 
       - name: Run loudness standard tests
         run: npm run test:loudness
