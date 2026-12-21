@@ -178,6 +178,43 @@ try {
     tests.fadeIn =
       peak(edit(b, { op: "Fade in", a: 0, b: 1 }), 0, 100) < 0.01;
 
+    // A short fade must affect only its configured duration.
+    const constant = new AudioBuffer({
+      numberOfChannels: 1,
+      sampleRate: 48000,
+      length: 48000,
+    });
+    constant.getChannelData(0).fill(1);
+
+    const fadeInShort = edit(constant, {
+      op: "Fade in",
+      a: 0,
+      b: 1,
+      duration: 0.25,
+    }).getChannelData(0);
+    const fadeOutShort = edit(constant, {
+      op: "Fade out",
+      a: 0,
+      b: 1,
+      duration: 0.25,
+    }).getChannelData(0);
+
+    tests.fadeInDuration =
+      Math.abs(fadeInShort[6000] - 0.5) < 0.002 &&
+      Math.abs(fadeInShort[24000] - 1) < 0.0001 &&
+      Math.abs(fadeInShort[47999] - 1) < 0.0001;
+
+    tests.fadeOutDuration =
+      Math.abs(fadeOutShort[24000] - 1) < 0.0001 &&
+      Math.abs(fadeOutShort[42000] - 0.5) < 0.002 &&
+      Math.abs(fadeOutShort[47999]) < 0.0001;
+
+    tests.fadeLegacy =
+      Math.abs(
+        edit(constant, { op: "Fade in", a: 0, b: 1 }).getChannelData(0)[24000] -
+          0.5,
+      ) < 0.002;
+
     tests.crop = edit(b, { op: "Crop", a: 0.5, b: 1 }).length === 24000;
     tests.remove = edit(b, { op: "Delete", a: 0.1, b: 0.2 }).length === 43200;
 
