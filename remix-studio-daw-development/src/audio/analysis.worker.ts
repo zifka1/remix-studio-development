@@ -49,6 +49,8 @@ self.onmessage = ({
       ? fmt(keyResult.confidence * 100, "%")
       : "—",
 
+    "Key changes": keyResult.changes || "—",
+
     "Sample peak": fmt(
       peak > 0
         ? 20 * Math.log10(peak)
