@@ -1,4 +1,3 @@
-
 {
   "name": "nextjs-postgresql-template",
   "private": true,
@@ -8,7 +7,8 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test:dsp": "node tests/dsp.mjs"
+    "test:dsp": "node tests/dsp.mjs",
+    "test:loudness": "node tests/loudness.mjs"
   },
   "dependencies": {
     "@alexgorbatchev/signalsmith-stretch": "^1.3.7",
