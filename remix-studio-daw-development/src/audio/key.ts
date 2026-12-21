@@ -178,10 +178,10 @@ function scoreKeys(chroma: Float64Array, bass: Float64Array) {
       // Profile fit, third quality, bass root and tonic prominence are
       // separate clues. Bass evidence helps resolve relative major/minor.
       const score =
-        0.52 * profileScore +
-        0.20 * modeEvidence +
-        0.18 * bassRoot +
-        0.10 * rootProminence;
+        0.42 * profileScore +
+        0.36 * modeEvidence +
+        0.14 * bassRoot +
+        0.08 * rootProminence;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
