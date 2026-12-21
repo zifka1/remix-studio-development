@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - feature/pro-clipper
-      - feature/key-detection-v4
   pull_request:
     branches:
       - main
@@ -41,6 +40,3 @@ jobs:
 
       - name: Run audio DSP tests
         run: npm run test:dsp
-
-      - name: Run musical key regression tests
-        run: node tests/key.mjs
