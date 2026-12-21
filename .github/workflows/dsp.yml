@@ -6,6 +6,7 @@ on:
     branches:
       - feature/pro-clipper
       - feature/loudness-bs1770
+      - feature/key-detection-v2
   pull_request:
     branches:
       - main
@@ -44,6 +45,9 @@ jobs:
 
       - name: Run BPM detector tests
         run: node tests/bpm.mjs
+
+      - name: Run musical key tests
+        run: node tests/key.mjs
 
       - name: Run loudness standard tests
         run: npm run test:loudness

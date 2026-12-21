@@ -1,10 +1,7 @@
-
 import { num } from "./model";
 import { measureLoudness } from "./loudness";
 import { detectBpm } from "./bpm";
-
-const mean = (a: number[]) =>
-  a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0;
+import { detectKey } from "./key";
 
 self.onmessage = ({
   data: { l, r, sr },
@@ -15,115 +12,41 @@ self.onmessage = ({
   let total = 0;
 
   const hop = Math.max(1, Math.round(sr / 100));
-  const chroma = new Float64Array(12);
 
-  // Collect raw sample peak and RMS.
+  // Measure the raw sample peak and RMS without allocating extra buffers.
   for (let i = 0; i < l.length; i += hop) {
-    let v = 0;
+    let windowEnergy = 0;
 
     for (let j = i; j < Math.min(i + hop, l.length); j++) {
       peak = Math.max(peak, Math.abs(l[j]), Math.abs(r[j]));
-      v += l[j] ** 2 + r[j] ** 2;
+      windowEnergy += l[j] ** 2 + r[j] ** 2;
     }
 
-    total += v;
+    total += windowEnergy;
   }
 
-  // Run the new spectral-flux BPM detector.
-  // This must happen before loudness processing.
-  const { bpm, confidence } = detectBpm(l, r, sr);
-
-  // Musical key detection.
-  const size = Math.min(8192, l.length);
-
-  if (size > 0) {
-    for (
-      let i = 0;
-      i + size <= l.length;
-      i += Math.max((sr / 2) | 0, Math.ceil(l.length / 160))
-    ) {
-      for (let note = 36; note < 85; note++) {
-        const coeff =
-          2 * Math.cos((2 * Math.PI * 440 * 2 ** ((note - 69) / 12)) / sr);
-
-        let a = 0;
-        let b = 0;
-
-        for (let j = i; j < i + size; j++) {
-          const x = l[j] + r[j] + coeff * a - b;
-          b = a;
-          a = x;
-        }
-
-        chroma[note % 12] += Math.sqrt(
-          Math.max(0, a * a + b * b - coeff * a * b),
-        );
-      }
-    }
-  }
-
-  let best = -1;
-  let key = "";
-
-  const center = mean([...chroma]);
-
-  for (const [mode, template] of [
-    [
-      "major",
-      [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
-    ],
-    [
-      "minor",
-      [6.33, 2.68, 3.52, 5.38, 2.6, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
-    ],
-  ] as const) {
-    for (let i = 0; i < 12; i++) {
-      let dot = 0;
-      let a = 0;
-      let b = 0;
-
-      template.forEach((v, j) => {
-        const x = chroma[(i + j) % 12] - center;
-        const y = v - mean([...template]);
-
-        dot += x * y;
-        a += x * x;
-        b += y * y;
-      });
-
-      const score = a * b > 0 ? dot / Math.sqrt(a * b) : 0;
-
-      if (score > best) {
-        best = score;
-        key =
-          "C C♯ D E♭ E F F♯ G A♭ A B♭ B".split(" ")[i] +
-          " " +
-          mode;
-      }
-    }
-  }
-
-  // BS.1770 / EBU R128 loudness measurement.
+  const { bpm, confidence: pulseConfidence } = detectBpm(l, r, sr);
+  const keyResult = detectKey(l, r, sr);
   const loudness = measureLoudness(l, r, sr);
 
-  const fmt = (v: number, u = " LUFS") =>
-    Number.isFinite(v) ? num(v, 1) + u : "—";
+  const fmt = (value: number, unit = " LUFS") =>
+    Number.isFinite(value) ? num(value, 1) + unit : "—";
 
   postMessage({
     "Estimated BPM": bpm ? num(bpm, 1) + " BPM" : "—",
 
     "Pulse confidence": bpm
-      ? fmt(confidence * 100, "%")
+      ? fmt(pulseConfidence * 100, "%")
       : "—",
 
     "Half / double": bpm
       ? `${num(bpm / 2, 1)} / ${num(bpm * 2, 1)}`
       : "—",
 
-    "Estimated key": key || "—",
+    "Estimated key": keyResult.key || "—",
 
-    "Chroma confidence": best > 0
-      ? fmt(best * 100, "%")
+    "Key confidence": keyResult.key
+      ? fmt(keyResult.confidence * 100, "%")
       : "—",
 
     "Sample peak": fmt(
@@ -135,9 +58,7 @@ self.onmessage = ({
 
     RMS: fmt(
       total > 0
-        ? 10 * Math.log10(
-            total / Math.max(1, l.length) / 2,
-          )
+        ? 10 * Math.log10(total / Math.max(1, l.length) / 2)
         : Number.NEGATIVE_INFINITY,
       " dBFS",
     ),

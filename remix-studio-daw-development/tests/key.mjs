@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import ts from "typescript";
+import { pathToFileURL } from "node:url";
+
+const compiled = path.join(os.tmpdir(), `remix-key-${process.pid}.mjs`);
+const noteNames = [
+  "C", "C♯", "D", "E♭", "E", "F",
+  "F♯", "G", "A♭", "A", "B♭", "B",
+];
+
+function makeProgression(
+  tonic,
+  mode,
+  sampleRate,
+  seconds = 10,
+  antiPhase = false,
+) {
+  const length = Math.floor(sampleRate * seconds);
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const roots = [tonic, (tonic + 5) % 12, (tonic + 7) % 12, tonic];
+  const chords =
+    mode === "major"
+      ? [[0, 4, 7], [0, 4, 7], [0, 4, 7], [0, 4, 7]]
+      : [[0, 3, 7], [0, 3, 7], [0, 4, 7], [0, 3, 7]];
+
+  for (let chord = 0; chord < 4; chord++) {
+    const from = Math.floor((chord * length) / 4);
+    const to = Math.floor(((chord + 1) * length) / 4);
+    const root = roots[chord];
+
+    for (let i = from; i < to; i++) {
+      const t = (i - from) / sampleRate;
+      const fade = Math.min(
+        1,
+        t * 18,
+        Math.max(0, ((to - i) / sampleRate) * 12),
+      );
+      const midiNotes = [
+        36 + root,
+        48 + root,
+        ...chords[chord].map((offset) => 60 + root + offset),
+      ];
+      let value = 0;
+
+      for (let noteIndex = 0; noteIndex < midiNotes.length; noteIndex++) {
+        const frequency =
+          440 * 2 ** ((midiNotes[noteIndex] - 69) / 12);
+        const phase = noteIndex * 0.73 + chord * 0.31;
+
+        for (let harmonic = 1; harmonic <= 4; harmonic++) {
+          value +=
+            (0.16 / harmonic ** 1.25) *
+            Math.sin(
+              2 * Math.PI * frequency * harmonic * 1.0003 * t + phase,
+            );
+        }
+      }
+
+      const sample = value * fade * 0.4;
+      left[i] = sample;
+      right[i] = antiPhase ? -sample : sample;
+    }
+  }
+
+  return { left, right };
+}
+
+try {
+  const source = await fs.readFile("src/audio/key.ts", "utf8");
+  const javascript = ts.transpile(source, {
+    module: ts.ModuleKind.ES2022,
+    target: ts.ScriptTarget.ES2022,
+  });
+  await fs.writeFile(compiled, javascript, "utf8");
+
+  const { detectKey } = await import(pathToFileURL(compiled).href);
+  const results = [];
+
+  for (const mode of ["major", "minor"]) {
+    for (let tonic = 0; tonic < 12; tonic++) {
+      const sampleRate = tonic % 2 ? 48000 : 44100;
+      const { left, right } = makeProgression(
+        tonic,
+        mode,
+        sampleRate,
+        10,
+        tonic === 3,
+      );
+      const result = detectKey(left, right, sampleRate);
+      const expected = `${noteNames[tonic]} ${mode}`;
+
+      assert.equal(
+        result.key,
+        expected,
+        `Expected ${expected}, got ${result.key}`,
+      );
+      assert.ok(
+        result.confidence >= 0.25,
+        `Low confidence for ${expected}: ${result.confidence}`,
+      );
+
+      results.push({
+        expected,
+        detected: result.key,
+        confidence: Number(result.confidence.toFixed(3)),
+      });
+    }
+  }
+
+  const sampleRate = 44100;
+  const silence = new Float32Array(sampleRate * 4);
+  assert.equal(detectKey(silence, silence, sampleRate).key, "");
+
+  const short = new Float32Array(sampleRate * 2);
+  assert.equal(detectKey(short, short, sampleRate).key, "");
+
+  const tone = new Float32Array(sampleRate * 5);
+  for (let i = 0; i < tone.length; i++) {
+    tone[i] = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.5;
+  }
+  assert.equal(detectKey(tone, tone, sampleRate).key, "");
+
+  const noise = new Float32Array(sampleRate * 5);
+  let seed = 7;
+  for (let i = 0; i < noise.length; i++) {
+    seed = Math.imul(seed, 16807) >>> 0;
+    noise[i] = (seed / 4294967296 - 0.5) * 0.4;
+  }
+  assert.equal(detectKey(noise, noise, sampleRate).key, "");
+
+  console.log({
+    keyCases: results,
+    majorMinorCases: results.length,
+    silence: "PASS",
+    shortAudio: "PASS",
+    singleTone: "PASS",
+    whiteNoise: "PASS",
+  });
+} finally {
+  await fs.rm(compiled, { force: true });
+}
