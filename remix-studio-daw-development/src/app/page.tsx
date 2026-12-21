@@ -797,7 +797,8 @@ export default function Home() {
                 )}
                 <p>
                   Analyze the complete processed edit. Tempo and key are
-                  estimates.
+                  estimates. Key confidence is an evidence score, not a
+                  statistical probability.
                 </p>
                 <button
                   className="primary"
