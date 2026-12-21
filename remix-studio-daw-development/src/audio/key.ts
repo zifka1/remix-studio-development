@@ -118,7 +118,11 @@ function analyzeChannel(
     power[bin] = real[bin] ** 2 + imag[bin] ** 2;
 }
 
-function correlation(a: Float64Array, b: readonly number[]) {
+function correlation(
+  a: Float64Array,
+  b: readonly number[],
+  tonic: number,
+) {
   const averageA = mean(a);
   let averageB = 0;
   for (const value of b) averageB += value;
@@ -129,7 +133,8 @@ function correlation(a: Float64Array, b: readonly number[]) {
   let energyB = 0;
 
   for (let i = 0; i < 12; i++) {
-    const x = a[i] - averageA;
+    // Rotate the key profile to the candidate tonic.
+    const x = a[(tonic + i) % 12] - averageA;
     const y = b[i] - averageB;
     dot += x * y;
     energyA += x * x;
@@ -329,10 +334,7 @@ export function detectKey(
   for (let tonic = 0; tonic < 12; tonic++) {
     for (const mode of ["major", "minor"] as const) {
       const profile = PROFILES[mode];
-      const profileScore = correlation(
-        chroma,
-        Array.from({ length: 12 }, (_, degree) => profile[degree]),
-      );
+      const profileScore = correlation(chroma, profile, tonic);
 
       // A minor/major third is the strongest direct clue separating modes.
       const majorThird = chroma[(tonic + 4) % 12];
