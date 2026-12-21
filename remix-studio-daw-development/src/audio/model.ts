@@ -223,6 +223,9 @@ export type Edit = {
   op: string;
   a: number;
   b: number;
+  // Optional fade length in source-audio seconds.
+  // Missing values preserve the legacy full-selection fade behavior.
+  duration?: number;
 };
 
 export type Project = {
@@ -259,9 +262,9 @@ export function timing(c: Chain) {
   return !c.bypass && f?.on ? f.p : fx("Speed & Pitch").p;
 }
 
-export function edit(input: AudioBuffer, { op, a, b }: Edit) {
-  const start = Math.round(a * input.sampleRate),
-    end = Math.min(input.length, Math.round(b * input.sampleRate)),
+export function edit(input: AudioBuffer, { op, a, b, duration }: Edit) {
+  const start = Math.max(0, Math.min(input.length, Math.round(a * input.sampleRate))),
+    end = Math.max(start, Math.min(input.length, Math.round(b * input.sampleRate))),
     len = end - start;
 
   const out = new AudioBuffer({
@@ -283,13 +286,24 @@ export function edit(input: AudioBuffer, { op, a, b }: Edit) {
       data.set(original);
       const region = data.subarray(start, end);
 
-      if (op === "Reverse") region.reverse();
-      else
-        for (let i = 0; i < len; i++)
-          region[i] *=
-            op === "Fade in"
-              ? i / Math.max(1, len - 1)
-              : 1 - i / Math.max(1, len - 1);
+      if (op === "Reverse") {
+        region.reverse();
+      } else {
+        // Old projects without a duration continue to fade across the full selection.
+        const fadeSamples =
+          duration === undefined || !Number.isFinite(duration)
+            ? len
+            : clamp(Math.round(duration * input.sampleRate), 1, Math.max(1, len));
+
+        if (op === "Fade in") {
+          for (let i = 0; i < fadeSamples; i++)
+            region[i] *= i / Math.max(1, fadeSamples - 1);
+        } else {
+          const fadeStart = len - fadeSamples;
+          for (let i = fadeStart; i < len; i++)
+            region[i] *= (len - 1 - i) / Math.max(1, fadeSamples - 1);
+        }
+      }
     }
   }
 
