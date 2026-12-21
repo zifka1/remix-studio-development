@@ -111,6 +111,28 @@ try {
     }
   }
 
+  // A track with a long E-flat-minor body and two shorter key changes.
+  // The dominant-key result should not be hijacked by the outro.
+  const mainBody = makeProgression(3, "minor", 44100, 48);
+  const firstOutro = makeProgression(6, "major", 44100, 8);
+  const finalOutro = makeProgression(0, "minor", 44100, 8);
+  const mixedLeft = new Float32Array(
+    mainBody.left.length + firstOutro.left.length + finalOutro.left.length,
+  );
+  const mixedRight = new Float32Array(mixedLeft.length);
+  let offset = 0;
+  for (const part of [mainBody, firstOutro, finalOutro]) {
+    mixedLeft.set(part.left, offset);
+    mixedRight.set(part.right, offset);
+    offset += part.left.length;
+  }
+  const mixedResult = detectKey(mixedLeft, mixedRight, 44100);
+  assert.equal(
+    mixedResult.key,
+    "E♭ minor",
+    `Expected dominant E♭ minor with short outro changes, got ${mixedResult.key}`,
+  );
+
   const sampleRate = 44100;
   const silence = new Float32Array(sampleRate * 4);
   assert.equal(detectKey(silence, silence, sampleRate).key, "");
