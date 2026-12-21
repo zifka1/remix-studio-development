@@ -106,11 +106,6 @@ export class Engine {
     }
   }
 
-  /**
-   * Disconnect the stretch node from one specific graph.
-   * This is important when two graphs are temporarily connected
-   * during a crossfade.
-   */
   private disconnectStretchFrom(
     graph?: Graph,
     node = this.stretchNode,
@@ -149,7 +144,6 @@ export class Engine {
     }
 
     try {
-      // Remove every remaining output connection.
       node.disconnect();
       node.port.close();
     } catch {
@@ -160,11 +154,6 @@ export class Engine {
     this.connectedGraph = undefined;
   }
 
-  /**
-   * Complete an active graph transition.
-   * The current graph remains active.
-   * The old graph and its AudioWorklet connection are removed.
-   */
   private finishGraphTransition() {
     if (this.graphFadeTimer !== undefined) {
       clearTimeout(this.graphFadeTimer);
@@ -481,14 +470,11 @@ export class Engine {
 
     this.state = s;
 
-    // Loading a different source still requires stopping and preparing it.
-    // Changing the effect graph no longer stops playback.
     if (rawChanged && this.playing) {
       this.pause();
     }
 
     if (rebuild) {
-      // Finish a previous transition before starting a new one.
       this.finishGraphTransition();
 
       const previous = this.graph;
@@ -505,7 +491,6 @@ export class Engine {
         previous &&
         previousBus
       ) {
-        // Feed the current audio into both graphs during the crossfade.
         this.stretchNode.connect(next.input);
         this.connectedGraph = next;
 
@@ -528,7 +513,6 @@ export class Engine {
         this.graphFadeTimer = setTimeout(() => {
           const oldGraph = this.previousGraph;
 
-          // Critical cleanup: remove the old worklet connection.
           this.disconnectStretchFrom(oldGraph);
 
           oldGraph?.dispose();
@@ -539,8 +523,6 @@ export class Engine {
           this.graphFadeTimer = undefined;
         }, 70);
       } else {
-        // No active playback: replace the graph immediately.
-        // Remove the old worklet connection before disposing the graph.
         this.disconnectStretchFrom(previous);
 
         previous?.dispose();
@@ -566,7 +548,6 @@ export class Engine {
       return;
     }
 
-    // Preparing audio is needed only when a new/edited source is loaded.
     this.resumePending = resume;
     this.raw = raw;
     this.buffer = raw;
@@ -704,7 +685,7 @@ export class Engine {
   }
 }
 
-export async function decode(file: File) {
+export async function decode(file: File, targetSampleRate?: number) {
   if (!/\.(mp3|wav|flac|m4a|aac|ogg|opus)$/i.test(file.name))
     throw Error("Unsupported file format. Choose an audio file.");
 
@@ -721,19 +702,34 @@ export async function decode(file: File) {
     console.warn("Cannot read embedded tags", e);
   }
 
-  const rate = metadata?.format.sampleRate || 48000;
+  const sourceRate = metadata?.format.sampleRate || 48000;
 
+  const rate =
+    typeof targetSampleRate === "number" &&
+    Number.isFinite(targetSampleRate) &&
+    targetSampleRate >= 8000 &&
+    targetSampleRate <= 192000
+      ? Math.round(targetSampleRate)
+      : sourceRate;
+
+  // Decode directly at the AudioContext rate.
+  // This avoids creating a second full-size AudioBuffer later.
   if ((metadata?.format.duration || 0) * rate > 55000000)
     throw Error(
       "Recording exceeds the local PCM memory budget. Choose a shorter recording.",
     );
 
-  const b = await new OfflineAudioContext(2, 1, rate).decodeAudioData(
-    await file.arrayBuffer(),
-  );
+  const decoder = new OfflineAudioContext(2, 1, rate);
+  const encoded = await file.arrayBuffer();
+  const b = await decoder.decodeAudioData(encoded);
 
   if (!b.length || b.numberOfChannels > 2)
     throw Error("Only mono and stereo files are supported.");
+
+  if (b.length > 55000000)
+    throw Error(
+      "Decoded audio exceeds the local PCM memory budget. Choose a shorter recording.",
+    );
 
   const m = metadata?.common;
   const pic = m?.picture?.[0];
