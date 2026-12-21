@@ -1,10 +1,10 @@
-
 name: DSP Quality Checks
 
 on:
   push:
     branches:
       - feature/pro-clipper
+      - feature/loudness-bs1770
   pull_request:
     branches:
       - main
@@ -40,3 +40,6 @@ jobs:
 
       - name: Run audio DSP tests
         run: npm run test:dsp
+
+      - name: Run loudness standard tests
+        run: npm run test:loudness
