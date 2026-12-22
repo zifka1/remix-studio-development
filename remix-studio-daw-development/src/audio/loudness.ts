@@ -174,6 +174,8 @@ function measureTruePeakValue(
   );
 }
 
+export { measureTruePeakValue as measureTruePeak };
+
 export function measureLoudness(
   left: Float32Array,
   right: Float32Array,
