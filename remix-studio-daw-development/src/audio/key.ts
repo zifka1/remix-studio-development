@@ -545,14 +545,40 @@ function scoreKeys(
         ? chroma[tonic] / maxChroma
         : 0;
       let tonicChordEvidence = 0;
+      let tonicChordWins = 0;
+      let chordFrames = 0;
+      const candidateThird = mode === "major" ? 4 : 3;
+
       for (const frame of frames) {
-        tonicChordEvidence += chordSupport(
+        const candidateSupport = chordSupport(
           frame,
           tonic,
-          mode === "major" ? 4 : 3,
+          candidateThird,
         );
+        let strongestTriad = 0;
+
+        // Compare the candidate tonic against every major and minor triad.
+        // This is mode-neutral evidence: no specific note/key is privileged.
+        for (let root = 0; root < 12; root++) {
+          strongestTriad = Math.max(
+            strongestTriad,
+            chordSupport(frame, root, 3),
+            chordSupport(frame, root, 4),
+          );
+        }
+
+        tonicChordEvidence += candidateSupport;
+        if (strongestTriad > 0.08) {
+          chordFrames++;
+          if (candidateSupport >= strongestTriad * 0.88)
+            tonicChordWins++;
+        }
       }
+
       tonicChordEvidence /= Math.max(1, frames.length);
+      const tonicChordWinRate = chordFrames > 0
+        ? tonicChordWins / chordFrames
+        : 0;
 
       // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
       // cadence that instead supports its related key or a dominant major chord.
@@ -565,20 +591,21 @@ function scoreKeys(
         ? cadenceByMinorTonic[relatedMinorTonic]
         : cadenceByMajorTonic[relatedMajorTonic];
       const functionalEvidence =
-        0.12 * ownCadence -
-        0.12 * competingCadence +
-        0.035 * tonicChordEvidence;
-      // Bass is supporting evidence, not the sole key selector: a dominant
-      // bass note must not override the tonal profile and minor/major thirds.
+        0.11 * ownCadence -
+        0.11 * competingCadence +
+        0.045 * tonicChordEvidence +
+        0.055 * tonicChordWinRate;
+      // Blend global pitch-class statistics with actual chord/root behaviour.
+      // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
-        ? 0.64 * profileScore +
-          0.20 * modeEvidence +
-          0.09 * bassRoot +
-          0.04 * rootProminence +
-          0.03 * triadSupport
-        : 0.68 * profileScore +
-          0.22 * modeEvidence +
-          0.03 * triadSupport) + functionalEvidence;
+        ? 0.57 * profileScore +
+          0.17 * modeEvidence +
+          0.12 * bassRoot +
+          0.055 * rootProminence +
+          0.035 * triadSupport
+        : 0.62 * profileScore +
+          0.19 * modeEvidence +
+          0.035 * triadSupport) + functionalEvidence;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
@@ -809,8 +836,12 @@ export function detectKey(
 
   const ranked = [...support.entries()].sort((a, b) => b[1] - a[1]);
   const [dominantKey, dominantWeight] = ranked[0];
+  const runnerUpWeight = ranked[1]?.[1] || 0;
   const dominantShare = totalSupport > 0
     ? dominantWeight / totalSupport
+    : 0;
+  const globalSeparation = totalSupport > 0
+    ? Math.max(0, dominantWeight - runnerUpWeight) / totalSupport
     : 0;
 
   if (dominantShare < 0.3) return empty;
@@ -826,8 +857,12 @@ export function detectKey(
 
   const averageConfidence =
     totalSupport > 0 ? confidenceTotal / totalSupport : 0;
+  // Confidence reflects three independent signals: local evidence quality,
+  // temporal dominance and separation from the runner-up key.
   const confidence = clamp(
-    0.55 * averageConfidence + 0.45 * dominantShare,
+    0.35 * averageConfidence +
+      0.35 * dominantShare +
+      0.30 * globalSeparation,
     0,
     1,
   );
