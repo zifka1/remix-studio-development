@@ -20,12 +20,12 @@ function makeDominantHeavyMajorProgression(
   includeBlueNote = true,
 ) {
   const progression = [
-    { root: tonic, intervals: [0, 4, 7], seconds: 4 },
-    { root: (tonic + 5) % 12, intervals: [0, 4, 7], seconds: 3 },
+    { root: tonic, intervals: [0, 4, 7], seconds: 8 },
+    { root: (tonic + 5) % 12, intervals: [0, 4, 7], seconds: 4 },
     { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 3 },
     { root: (tonic + 2) % 12, intervals: [0, 3, 7], seconds: 3 },
-    { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 8 },
-    { root: tonic, intervals: [0, 4, 7], seconds: 9 },
+    { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 4 },
+    { root: tonic, intervals: [0, 4, 7], seconds: 11 },
   ];
   const length = Math.floor(
     sampleRate * progression.reduce((sum, part) => sum + part.seconds, 0),
