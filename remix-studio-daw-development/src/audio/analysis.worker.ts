@@ -4,7 +4,6 @@ import { detectBpm as detectLegacyBpm } from "./bpm";
 import { detectKey as detectLegacyKey } from "./key";
 import {
   analyzeBpm,
-  chordFunctions,
   detectChords,
   detectKeyCandidates,
   init as initSonare,
@@ -183,53 +182,75 @@ function harmonyScore(
 ) {
   if (!chords.length) return 0.5;
 
-  const labels = chordFunctions({
-    chords,
-    key: { root: key.root as 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11, mode: key.mode },
-  });
+  const expectedQuality = key.mode === "major"
+    ? new Map([
+        [0, "major"], [2, "minor"], [4, "minor"], [5, "major"],
+        [7, "major"], [9, "minor"], [11, "diminished"],
+      ])
+    : new Map([
+        [0, "minor"], [2, "diminished"], [3, "major"], [5, "minor"],
+        [7, "major"], [8, "major"], [10, "major"], [11, "diminished"],
+      ]);
+
+  const majorQualities = new Set([
+    "major", "major7", "major6", "major9", "add9",
+    "dominant7", "dominant9", "dominant11", "dominant13",
+    "dominant7Sus4", "dominant7Flat9", "dominant7Sharp9",
+  ]);
+  const minorQualities = new Set([
+    "minor", "minor7", "minor6", "minorAdd9", "minorMajor7",
+  ]);
+  const diminishedQualities = new Set(["diminished", "dim7", "halfDim7"]);
+
+  const qualityMatches = (quality: string, expected: string) => {
+    if (expected === "major") return majorQualities.has(quality);
+    if (expected === "minor") return minorQualities.has(quality);
+    if (expected === "diminished") return diminishedQualities.has(quality);
+    return false;
+  };
 
   let total = 0;
   let diatonic = 0;
+  let qualityFit = 0;
   let tonic = 0;
   let dominant = 0;
   let subdominant = 0;
   let cadence = 0;
-  let previousRoman = "";
+  let previousInterval = -1;
 
-  const tonicRoman = key.mode === "major" ? "I" : "i";
-
-  for (const chord of labels) {
-    const weight = Math.max(0.1, chord.durationSec) * clamp(chord.confidence, 0, 1);
-    if (weight <= 0 || chord.romanNumeral === "N.C.") continue;
+  for (const chord of chords) {
+    const weight =
+      Math.max(0.1, chord.durationSec) * clamp(chord.confidence, 0, 1);
+    if (weight <= 0 || chord.quality === "unknown") continue;
 
     total += weight;
-    if (chord.function !== "chromatic" && chord.function !== "none") {
-      diatonic += weight;
-    }
-    if (chord.romanNumeral === tonicRoman) tonic += weight;
-    if (/^V/.test(chord.romanNumeral)) dominant += weight;
-    if (chord.function === "subdominant") subdominant += weight;
+    const interval = (chord.root - key.root + 12) % 12;
+    const expected = expectedQuality.get(interval);
 
-    if (/^V/.test(previousRoman) && chord.romanNumeral === tonicRoman) {
-      cadence += weight;
+    if (expected) {
+      diatonic += weight;
+      if (qualityMatches(chord.quality, expected)) qualityFit += weight;
     }
-    previousRoman = chord.romanNumeral;
+
+    if (interval === 0) {
+      tonic += qualityMatches(chord.quality, key.mode) ? weight : weight * 0.35;
+    }
+    if (interval === 7 && majorQualities.has(chord.quality)) dominant += weight;
+    if (interval === 2 || interval === 5) subdominant += weight;
+
+    if (previousInterval === 7 && interval === 0) cadence += weight;
+    previousInterval = interval;
   }
 
   if (total <= 0) return 0.5;
 
-  const diatonicRatio = diatonic / total;
-  const tonicRatio = tonic / total;
-  const dominantRatio = dominant / total;
-  const subdominantRatio = subdominant / total;
-  const cadenceRatio = clamp(cadence / Math.max(1, total * 0.25), 0, 1);
-
   return clamp(
-    0.48 * diatonicRatio +
-      0.20 * tonicRatio +
-      0.13 * dominantRatio +
-      0.10 * subdominantRatio +
-      0.09 * cadenceRatio,
+    0.42 * (diatonic / total) +
+      0.20 * (qualityFit / total) +
+      0.18 * (tonic / total) +
+      0.10 * (dominant / total) +
+      0.06 * (subdominant / total) +
+      0.04 * clamp(cadence / Math.max(1, total * 0.25), 0, 1),
     0,
     1,
   );
@@ -469,6 +490,7 @@ self.onmessage = async ({
   let analysis: ReturnType<typeof analyzeWithSonare> | undefined;
   let fallbackKey: ReturnType<typeof detectLegacyKey> | undefined;
   let fallbackBpm = 0;
+  let fallbackBpmConfidence = 0;
   let engine = "libsonare WASM 2.1.0";
 
   try {
@@ -477,11 +499,14 @@ self.onmessage = async ({
   } catch (error) {
     console.warn("libsonare analysis failed; using the legacy fallback.", error);
     engine = "Legacy DSP fallback";
-    fallbackBpm = detectLegacyBpm(l, r, sr);
+    const legacyTempo = detectLegacyBpm(l, r, sr);
+    fallbackBpm = legacyTempo.bpm;
+    fallbackBpmConfidence = legacyTempo.confidence;
     fallbackKey = detectLegacyKey(l, r, sr);
   }
 
-  const bpm = analysis?.bpm ?? fallbackBpm;
+  const bpm =
+    analysis?.bpm && analysis.bpm > 0 ? analysis.bpm : fallbackBpm;
   const bpmCandidates = analysis?.bpmCandidates ?? [];
   const keyName = analysis?.key || fallbackKey?.key || "";
   const camelot = analysis?.camelot || fallbackKey?.camelot || "";
@@ -504,7 +529,9 @@ self.onmessage = async ({
   postMessage({
     "Analyzer engine": engine,
     "Estimated BPM": displayedBpm ? displayedBpm + " BPM" : "—",
-    "Pulse confidence": bpm ? fmt((analysis?.bpmConfidence ?? 0) * 100, "%") : "—",
+    "Pulse confidence": bpm
+      ? fmt((analysis?.bpmConfidence ?? fallbackBpmConfidence) * 100, "%")
+      : "—",
     "Half / double": displayedBpm ? half + " / " + double : "—",
     "BPM candidates": alternatives || "—",
     "Estimated key": keyName || "—",
