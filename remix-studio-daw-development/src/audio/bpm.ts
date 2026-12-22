@@ -1,13 +1,32 @@
-
 const FRAME_SIZE = 2048;
 const HOP_SECONDS = 0.01;
 
 const MIN_BPM = 60;
 const MAX_BPM = 200;
 
-// When two tempo peaks are close, prefer the faster plausible tempo.
-// This helps prevent 160 BPM from being reported as 80 BPM.
+// Tempo candidates within this ratio are plausible metrical alternatives.
+// Keep the existing preference for a faster beat only when its evidence is
+// close to the strongest candidate; never double tempo unconditionally.
 const FASTER_TEMPO_THRESHOLD = 0.82;
+
+const FEATURE_WEIGHTS = [0.34, 0.24, 0.27, 0.15] as const;
+const WINDOW_SECONDS = 24;
+const WINDOW_STEP_SECONDS = 12;
+const TEMPO_MATCH_TOLERANCE = 0.035;
+
+type TempoCandidate = {
+  bpm: number;
+  confidence: number;
+  lag: number;
+  consensus: number;
+};
+
+type TempoWindow = {
+  start: number;
+  end: number;
+  bestLag: number;
+  bestScore: number;
+};
 
 function fft(real: Float64Array, imag: Float64Array) {
   const n = real.length;
@@ -15,10 +34,7 @@ function fft(real: Float64Array, imag: Float64Array) {
   for (let i = 1, j = 0; i < n; i++) {
     let bit = n >> 1;
 
-    for (; j & bit; bit >>= 1) {
-      j ^= bit;
-    }
-
+    for (; j & bit; bit >>= 1) j ^= bit;
     j ^= bit;
 
     if (i < j) {
@@ -57,11 +73,134 @@ function fft(real: Float64Array, imag: Float64Array) {
   }
 }
 
-type TempoCandidate = {
-  bpm: number;
-  confidence: number;
-  lag: number;
-};
+/**
+ * Remove slow envelope movement and normalize each onset feature separately.
+ * This prevents loud bass or bright hi-hats from dominating every other band.
+ */
+function normalizeOnset(values: number[]) {
+  const output = new Float64Array(values.length);
+  let energy = 0;
+
+  for (let i = 0; i < values.length; i++) {
+    const from = Math.max(0, i - 6);
+    const to = Math.min(values.length, i + 7);
+    let localMean = 0;
+
+    for (let j = from; j < to; j++) localMean += values[j];
+    localMean /= Math.max(1, to - from);
+
+    const value = Math.max(0, values[i] - localMean);
+    output[i] = value;
+    energy += value * value;
+  }
+
+  const rms = Math.sqrt(energy / Math.max(1, output.length));
+  if (rms <= 1e-12) return output;
+
+  for (let i = 0; i < output.length; i++) {
+    // Log-like compression limits isolated transients without flattening
+    // the weaker rhythmic events that are useful for beat tracking.
+    output[i] = Math.log1p(output[i] / rms);
+  }
+
+  return output;
+}
+
+function normalizedCorrelation(
+  envelope: Float64Array,
+  lag: number,
+  start: number,
+  end: number,
+) {
+  let cross = 0;
+  let energyA = 0;
+  let energyB = 0;
+
+  for (let i = start + lag; i < end; i++) {
+    const a = envelope[i];
+    const b = envelope[i - lag];
+
+    cross += a * b;
+    energyA += a * a;
+    energyB += b * b;
+  }
+
+  if (energyA <= 1e-16 || energyB <= 1e-16) return 0;
+  return cross / Math.sqrt(energyA * energyB);
+}
+
+function featureCorrelation(
+  features: Float64Array[],
+  lag: number,
+  start: number,
+  end: number,
+) {
+  let weighted = 0;
+  let totalWeight = 0;
+
+  for (let feature = 0; feature < features.length; feature++) {
+    const weight = FEATURE_WEIGHTS[feature];
+    const score = normalizedCorrelation(
+      features[feature],
+      lag,
+      start,
+      end,
+    );
+
+    weighted += Math.max(0, score) * weight;
+    totalWeight += weight;
+  }
+
+  return totalWeight > 0 ? weighted / totalWeight : 0;
+}
+
+function interpolatePeak(scores: Float64Array, index: number) {
+  const left = index > 0 ? scores[index - 1] : scores[index];
+  const center = scores[index];
+  const right = index + 1 < scores.length
+    ? scores[index + 1]
+    : scores[index];
+
+  const denominator = left - 2 * center + right;
+  if (Math.abs(denominator) <= 1e-12) return 0;
+
+  return Math.max(
+    -0.5,
+    Math.min(0.5, 0.5 * (left - right) / denominator),
+  );
+}
+
+function findWindowTempo(
+  features: Float64Array[],
+  start: number,
+  end: number,
+  minLag: number,
+  maxLag: number,
+) {
+  let bestLag = 0;
+  let bestScore = 0;
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    const score = featureCorrelation(features, lag, start, end);
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = lag;
+    }
+  }
+
+  if (!bestLag) return { bestLag: 0, bestScore: 0 };
+
+  return {
+    bestLag: bestLag + interpolatePeak(
+      Float64Array.from(
+        { length: maxLag - minLag + 1 },
+        (_, i) => featureCorrelation(features, minLag + i, start, end),
+      ),
+      bestLag - minLag,
+    ),
+    bestScore,
+  };
+}
 
 export function detectBpm(
   left: Float32Array,
@@ -80,167 +219,216 @@ export function detectBpm(
 
   const hop = Math.max(1, Math.round(sampleRate * HOP_SECONDS));
   const frameRate = sampleRate / hop;
-
   const real = new Float64Array(FRAME_SIZE);
   const imag = new Float64Array(FRAME_SIZE);
   const previous = new Float64Array(FRAME_SIZE / 2);
   const window = new Float64Array(FRAME_SIZE);
 
   for (let i = 0; i < FRAME_SIZE; i++) {
-    window[i] =
-      0.5 -
-      0.5 * Math.cos((2 * Math.PI * i) / (FRAME_SIZE - 1));
+    window[i] = 0.5 - 0.5 * Math.cos(
+      (2 * Math.PI * i) / (FRAME_SIZE - 1),
+    );
   }
 
-  const onset: number[] = [];
+  const fluxAll: number[] = [];
+  const fluxLow: number[] = [];
+  const fluxMid: number[] = [];
+  const fluxHigh: number[] = [];
 
-  // 1. Spectral flux onset detection.
+  // 1. Multi-band spectral flux. Using frequency bands separately keeps
+  // bass transients, body/percussion and high-frequency attacks represented.
   for (
     let start = 0;
     start + FRAME_SIZE <= length;
     start += hop
   ) {
     for (let i = 0; i < FRAME_SIZE; i++) {
-      real[i] =
-        ((left[start + i] + right[start + i]) * 0.5) *
-        window[i];
-
+      // The usual stereo downmix is retained for phase-coherent material.
+      real[i] = ((left[start + i] + right[start + i]) * 0.5) * window[i];
       imag[i] = 0;
     }
 
     fft(real, imag);
 
-    let flux = 0;
+    let total = 0;
+    let low = 0;
+    let mid = 0;
+    let high = 0;
 
     for (let bin = 2; bin < FRAME_SIZE / 2; bin++) {
       const magnitude = Math.hypot(real[bin], imag[bin]);
-      const difference = magnitude - previous[bin];
-
-      if (difference > 0) {
-        flux += difference;
-      }
-
+      const difference = Math.max(0, magnitude - previous[bin]);
       previous[bin] = magnitude;
+
+      if (difference <= 0) continue;
+
+      const frequency = (bin * sampleRate) / FRAME_SIZE;
+      total += difference;
+
+      if (frequency >= 35 && frequency < 180) {
+        low += difference;
+      } else if (frequency >= 180 && frequency < 2200) {
+        mid += difference;
+      } else if (frequency >= 2200 && frequency < 10000) {
+        high += difference;
+      }
     }
 
-    onset.push(flux);
+    fluxAll.push(total);
+    fluxLow.push(low);
+    fluxMid.push(mid);
+    fluxHigh.push(high);
   }
 
-  if (onset.length < frameRate * 3) {
+  if (fluxAll.length < frameRate * 3) {
     return { bpm: 0, confidence: 0 };
   }
 
-  // 2. Remove slow changes from the onset envelope.
-  const centered = onset.map((value, i) => {
-    const from = Math.max(0, i - 5);
-    const to = Math.min(onset.length, i + 6);
+  const features = [
+    normalizeOnset(fluxAll),
+    normalizeOnset(fluxLow),
+    normalizeOnset(fluxMid),
+    normalizeOnset(fluxHigh),
+  ];
 
-    let local = 0;
-
-    for (let j = from; j < to; j++) {
-      local += onset[j];
-    }
-
-    const average = local / (to - from);
-
-    return Math.max(0, value - average);
-  });
-
-  // 3. Normalized autocorrelation.
-  const correlation = (lag: number) => {
-    let cross = 0;
-    let energyA = 0;
-    let energyB = 0;
-
-    for (let i = lag; i < centered.length; i++) {
-      const a = centered[i];
-      const b = centered[i - lag];
-
-      cross += a * b;
-      energyA += a * a;
-      energyB += b * b;
-    }
-
-    if (energyA <= 0 || energyB <= 0) {
-      return 0;
-    }
-
-    return cross / Math.sqrt(energyA * energyB);
-  };
-
-  const minLag = Math.floor((60 * frameRate) / MAX_BPM);
+  const minLag = Math.max(1, Math.floor((60 * frameRate) / MAX_BPM));
   const maxLag = Math.ceil((60 * frameRate) / MIN_BPM);
+  const frameCount = features[0].length;
 
-  const scores: number[] = [];
+  // 2. Global autocorrelation plus overlapping local tempograms.
+  // Local windows make a short intro/drop less likely to dictate the BPM
+  // of the complete track.
+  const windowSize = Math.min(
+    frameCount,
+    Math.max(1, Math.round(frameRate * WINDOW_SECONDS)),
+  );
+  const windowStep = Math.max(
+    1,
+    Math.round(frameRate * WINDOW_STEP_SECONDS),
+  );
+  const windows: TempoWindow[] = [];
 
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    scores.push(correlation(lag));
+  for (let start = 0; start + Math.min(windowSize, frameRate * 5) <= frameCount; start += windowStep) {
+    const end = Math.min(frameCount, start + windowSize);
+    const result = findWindowTempo(features, start, end, minLag, maxLag);
+
+    windows.push({
+      start,
+      end,
+      bestLag: result.bestLag,
+      bestScore: result.bestScore,
+    });
+
+    if (end === frameCount) break;
   }
 
-  // 4. Find local tempo peaks and interpolate their positions.
+  if (!windows.length) {
+    const result = findWindowTempo(features, 0, frameCount, minLag, maxLag);
+    windows.push({
+      start: 0,
+      end: frameCount,
+      bestLag: result.bestLag,
+      bestScore: result.bestScore,
+    });
+  }
+
+  const globalScores = new Float64Array(maxLag - minLag + 1);
+  const localScores = new Float64Array(maxLag - minLag + 1);
+  const combinedScores = new Float64Array(maxLag - minLag + 1);
+
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    const index = lag - minLag;
+    globalScores[index] = featureCorrelation(
+      features,
+      lag,
+      0,
+      frameCount,
+    );
+
+    let localTotal = 0;
+    let localWeight = 0;
+
+    for (const segment of windows) {
+      const durationWeight = Math.sqrt(
+        (segment.end - segment.start) / Math.max(1, windowSize),
+      );
+      localTotal +=
+        featureCorrelation(features, lag, segment.start, segment.end) *
+        durationWeight;
+      localWeight += durationWeight;
+    }
+
+    localScores[index] = localWeight > 0
+      ? localTotal / localWeight
+      : globalScores[index];
+
+    combinedScores[index] =
+      0.62 * globalScores[index] +
+      0.38 * localScores[index];
+  }
+
+  // 3. Keep only local maxima and interpolate each tempo peak.
   const candidates: TempoCandidate[] = [];
 
-  for (let i = 0; i < scores.length; i++) {
-    const current = scores[i];
-    const previousScore = i > 0 ? scores[i - 1] : 0;
-    const nextScore =
-      i + 1 < scores.length ? scores[i + 1] : 0;
+  for (let i = 0; i < combinedScores.length; i++) {
+    const current = combinedScores[i];
+    const previousScore = i > 0 ? combinedScores[i - 1] : 0;
+    const nextScore = i + 1 < combinedScores.length
+      ? combinedScores[i + 1]
+      : 0;
 
-    // Keep local maxima. The strict right comparison avoids
-    // counting both sides of a flat peak.
     if (
       current < previousScore ||
       current <= nextScore ||
-      current < 0.08
+      current < 0.055
     ) {
       continue;
     }
 
-    const denominator =
-      previousScore - 2 * current + nextScore;
-
-    let offset = 0;
-
-    if (Math.abs(denominator) > 1e-12) {
-      offset = 0.5 * (previousScore - nextScore) / denominator;
-      offset = Math.max(-0.5, Math.min(0.5, offset));
-    }
-
-    const integerLag = minLag + i;
-    const refinedLag = integerLag + offset;
-
-    if (refinedLag <= 0) {
-      continue;
-    }
+    const refinedLag = minLag + i + interpolatePeak(combinedScores, i);
+    if (refinedLag <= 0) continue;
 
     const bpm = (60 * frameRate) / refinedLag;
+    if (bpm < MIN_BPM || bpm > MAX_BPM) continue;
 
-    if (bpm < MIN_BPM || bpm > MAX_BPM) {
-      continue;
+    // Consensus counts the number of time windows whose strongest local
+    // period agrees with this candidate, without confusing half/double time.
+    let matchingWindows = 0;
+    let availableWindows = 0;
+
+    for (const segment of windows) {
+      if (segment.bestLag <= 0 || segment.bestScore < 0.055) continue;
+      const localBpm = (60 * frameRate) / segment.bestLag;
+      const relativeDifference = Math.abs(localBpm - bpm) / bpm;
+      availableWindows++;
+      if (relativeDifference <= TEMPO_MATCH_TOLERANCE)
+        matchingWindows++;
     }
+
+    const consensus = availableWindows > 0
+      ? matchingWindows / availableWindows
+      : 0;
+    const confidence =
+      0.82 * current + 0.18 * consensus * current;
 
     candidates.push({
       bpm,
-      confidence: current,
+      confidence,
       lag: refinedLag,
+      consensus,
     });
   }
 
-  if (candidates.length === 0) {
+  if (!candidates.length) {
     return { bpm: 0, confidence: 0 };
   }
 
-  // 5. Find the strongest rhythm peak.
+  // 4. Select the strongest supported pulse, then resolve a plausible
+  // half-time/double-time ambiguity only when the faster peak is close.
   const strongest = candidates.reduce((best, candidate) =>
-    candidate.confidence > best.confidence
-      ? candidate
-      : best,
+    candidate.confidence > best.confidence ? candidate : best,
   );
 
-  // 6. Resolve half-time / double-time ambiguity.
-  // If a faster peak has at least 82% of the strongest peak's
-  // confidence, prefer it. This is a deliberate tempo preference,
-  // not a guarantee of the artist's intended beat interpretation.
   const plausibleFaster = candidates.filter(
     (candidate) =>
       candidate.bpm > strongest.bpm &&
@@ -248,17 +436,25 @@ export function detectBpm(
         strongest.confidence * FASTER_TEMPO_THRESHOLD,
   );
 
-  const selected =
-    plausibleFaster.length > 0
-      ? plausibleFaster.reduce((fastest, candidate) =>
-          candidate.bpm > fastest.bpm
-            ? candidate
-            : fastest,
-        )
-      : strongest;
+  const selected = plausibleFaster.length > 0
+    ? plausibleFaster.reduce((fastest, candidate) =>
+        candidate.bpm > fastest.bpm ? candidate : fastest,
+      )
+    : strongest;
+
+  // 5. Confidence reflects periodicity strength and agreement across time,
+  // not merely the height of a single autocorrelation peak.
+  const strength = Math.max(
+    0,
+    Math.min(1, (selected.confidence - 0.035) / 0.42),
+  );
+  const confidence = Math.max(
+    0,
+    Math.min(1, 0.68 * strength + 0.32 * selected.consensus),
+  );
 
   return {
     bpm: selected.bpm,
-    confidence: selected.confidence,
+    confidence,
   };
 }
