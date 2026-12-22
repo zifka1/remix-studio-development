@@ -112,6 +112,8 @@ export default function Home() {
     input = useRef<HTMLInputElement>(null),
     dialog = useRef<HTMLDialogElement>(null),
     worker = useRef<Worker | null>(null),
+    workerReady = useRef<Promise<void> | null>(null),
+    workerBusy = useRef(false),
     workerTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     ticket = useRef(0);
   const {
@@ -131,11 +133,68 @@ export default function Home() {
     erase,
   } = useProject(prefs.autosave, notify);
   useEffect(() => e.subscribe(() => draw((x) => x + 1)), [e]);
+  const prepareWorker = useCallback(() => {
+    if (worker.current && workerReady.current) return workerReady.current;
+
+    const instance = new Worker(
+      new URL("../audio/analysis.worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    worker.current = instance;
+
+    const ready = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        instance.terminate();
+        if (worker.current === instance) {
+          worker.current = null;
+          workerReady.current = null;
+        }
+        reject(new Error("Analyzer worker startup timed out."));
+      }, 15_000);
+
+      instance.onmessage = (event: MessageEvent) => {
+        if (event.data?.type !== "ready" || settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        instance.onmessage = null;
+        instance.onerror = null;
+        resolve();
+      };
+
+      instance.onerror = (event) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        instance.terminate();
+        if (worker.current === instance) {
+          worker.current = null;
+          workerReady.current = null;
+        }
+        reject(new Error(event.message || "Analyzer worker failed to initialize."));
+      };
+    });
+
+    workerReady.current = ready;
+    return ready;
+  }, []);
+
+  // Start parsing and compiling the worker bundle before the user presses Analyze.
+  useEffect(() => {
+    void prepareWorker().catch((error) => {
+      console.warn("Analyzer warm-up failed; it will retry on first use.", error);
+    });
+  }, [prepareWorker]);
+
   useEffect(
     () => () => {
       if (workerTimer.current) clearTimeout(workerTimer.current);
       worker.current?.terminate();
       worker.current = null;
+      workerReady.current = null;
+      workerBusy.current = false;
     },
     [],
   );
@@ -182,15 +241,21 @@ export default function Home() {
   }, [raw]);
   useEffect(() => {
     ticket.current++;
+    if (workerBusy.current) {
+      worker.current?.terminate();
+      worker.current = null;
+      workerReady.current = null;
+      workerBusy.current = false;
+      void prepareWorker().catch((error) => {
+        console.warn("Analyzer worker restart failed.", error);
+      });
+    }
     const id = requestAnimationFrame(() => {
       report({});
       analyze("");
     });
-    return () => {
-      cancelAnimationFrame(id);
-      worker.current?.terminate();
-    };
-  }, [raw, p.chain]);
+    return () => cancelAnimationFrame(id);
+  }, [raw, p.chain, prepareWorker]);
   useEffect(() => {
     if (modal) dialog.current?.showModal();
     else dialog.current?.close();
@@ -232,133 +297,148 @@ export default function Home() {
     if (!raw || analyzing) return;
     const id = ++ticket.current;
     let initialResultReceived = false;
-    const w =
-      worker.current ??
-      new Worker(new URL("../audio/analysis.worker.ts", import.meta.url), {
-        type: "module",
-      });
-    worker.current = w;
 
-    const clearTimer = () => {
-      if (workerTimer.current) clearTimeout(workerTimer.current);
-      workerTimer.current = null;
-    };
-    const armTimeout = (milliseconds: number) => {
-      clearTimer();
-      workerTimer.current = setTimeout(() => {
+    // The worker is prepared on app load, so this is already warm for normal use.
+    analyze("Analyzing BPM and key…");
+    void prepareWorker()
+      .then(() => {
         if (id !== ticket.current) return;
-        w.terminate();
-        worker.current = null;
-        workerTimer.current = null;
-        if (initialResultReceived) {
-          report((current) => ({
-            ...current,
-            "True peak": "Skipped: final measurement timed out",
-          }));
-        } else {
-          notify("Instant analysis timed out. Please try importing the audio again.");
-        }
-        analyze("");
-      }, milliseconds);
-    };
+        const w = worker.current;
+        if (!w) throw new Error("Analyzer worker is not available.");
 
-    w.onmessage = (ev) => {
-      if (id !== ticket.current) return;
-      const message = ev.data as {
-        type?: "progress" | "result" | "update" | "error";
-        message?: string;
-        done?: boolean;
-        result?: Results;
-      };
-
-      if (message.type === "progress") {
-        analyze(message.message || "Analyzing audio…");
-        return;
-      }
-
-      if (message.type === "error") {
-        clearTimer();
-        w.terminate();
-        worker.current = null;
-        analyze("");
-        if (initialResultReceived) {
-          report((current) => ({
-            ...current,
-            "Loudness analysis": "Unavailable",
-            "True peak": "Unavailable",
-          }));
-          notify("BPM and key are ready, but a level measurement failed.");
-        } else {
-          notify("Analysis failed: " + (message.message || "Unknown worker error"));
-        }
-        return;
-      }
-
-      if (message.type === "result" && message.result) {
-        initialResultReceived = true;
-        report(message.result);
-        analyze("Finishing loudness measurements…");
-        armTimeout(120_000);
-        return;
-      }
-
-      if (message.type === "update" && message.result) {
-        report((current) => ({ ...current, ...message.result }));
-        if (message.done) {
+        workerBusy.current = true;
+        const clearTimer = () => {
+          if (workerTimer.current) clearTimeout(workerTimer.current);
+          workerTimer.current = null;
+        };
+        const armTimeout = (milliseconds: number) => {
           clearTimer();
+          workerTimer.current = setTimeout(() => {
+            if (id !== ticket.current) return;
+            w.terminate();
+            worker.current = null;
+            workerReady.current = null;
+            workerBusy.current = false;
+            workerTimer.current = null;
+            if (initialResultReceived) {
+              report((current) => ({
+                ...current,
+                "True peak": "Skipped: final measurement timed out",
+              }));
+            } else {
+              notify("Analysis timed out. Please try importing the audio again.");
+            }
+            analyze("");
+            void prepareWorker().catch(() => {});
+          }, milliseconds);
+        };
+
+        w.onmessage = (ev) => {
+          if (id !== ticket.current) return;
+          const message = ev.data as {
+            type?: "progress" | "result" | "update" | "error";
+            message?: string;
+            done?: boolean;
+            result?: Results;
+          };
+
+          if (message.type === "progress") {
+            analyze(message.message || "Analyzing audio…");
+            return;
+          }
+
+          if (message.type === "error") {
+            clearTimer();
+            workerBusy.current = false;
+            analyze("");
+            if (initialResultReceived) {
+              report((current) => ({
+                ...current,
+                "Loudness analysis": "Unavailable",
+                "True peak": "Unavailable",
+              }));
+              notify("BPM and key are ready, but a level measurement failed.");
+            } else {
+              notify("Analysis failed: " + (message.message || "Unknown worker error"));
+            }
+            return;
+          }
+
+          if (message.type === "result" && message.result) {
+            initialResultReceived = true;
+            report(message.result);
+            analyze("Finishing loudness measurements…");
+            armTimeout(120_000);
+            return;
+          }
+
+          if (message.type === "update" && message.result) {
+            report((current) => ({ ...current, ...message.result }));
+            if (message.done) {
+              clearTimer();
+              workerBusy.current = false;
+              analyze("");
+            }
+          }
+        };
+
+        w.onerror = () => {
+          clearTimer();
+          workerBusy.current = false;
           analyze("");
+          if (initialResultReceived) {
+            report((current) => ({
+              ...current,
+              "Loudness analysis": "Unavailable",
+              "True peak": "Unavailable",
+            }));
+            notify("BPM and key are ready, but the final measurement worker stopped.");
+          } else {
+            notify("Analysis worker failed. Reload the page and try again.");
+          }
+          w.terminate();
+          worker.current = null;
+          workerReady.current = null;
+          void prepareWorker().catch(() => {});
+        };
+
+        try {
+          const channelCount = raw.numberOfChannels > 1 ? 2 : 1;
+          const l = raw.getChannelData(0).slice();
+          // Mono PCM is duplicated for the stereo DSP APIs, but loudness still
+          // counts it as one channel.
+          const r = channelCount === 2
+            ? raw.getChannelData(1).slice()
+            : l.slice();
+          const pitch = timing(p.chain);
+          const speed = Number.isFinite(pitch.Speed) ? pitch.Speed : 1;
+          const semitones = (Number.isFinite(pitch.Pitch) ? pitch.Pitch : 0) +
+            (Number.isFinite(pitch.Cents) ? pitch.Cents / 100 : 0);
+
+          armTimeout(30_000);
+          w.postMessage(
+            {
+              l,
+              r,
+              sr: raw.sampleRate,
+              channelCount,
+              speed,
+              semitones,
+            },
+            [l.buffer, r.buffer],
+          );
+        } catch (err) {
+          clearTimer();
+          workerBusy.current = false;
+          analyze("");
+          notify(String(err));
         }
-      }
-    };
-
-    w.onerror = () => {
-      clearTimer();
-      w.terminate();
-      worker.current = null;
-      analyze("");
-      if (initialResultReceived) {
-        report((current) => ({
-          ...current,
-          "Loudness analysis": "Unavailable",
-          "True peak": "Unavailable",
-        }));
-        notify("BPM and key are ready, but the final measurement worker stopped.");
-      } else {
-        notify("Analysis worker failed to start. Reload the page and try again.");
-      }
-    };
-
-    try {
-      const channelCount = raw.numberOfChannels > 1 ? 2 : 1;
-      const l = raw.getChannelData(0).slice();
-      // A large number of uploads are mono. Duplicate their samples for the
-      // stereo DSP APIs, but tell the loudness meter to count one channel only.
-      const r = channelCount === 2
-        ? raw.getChannelData(1).slice()
-        : l.slice();
-      const pitch = timing(p.chain);
-      const speed = Number.isFinite(pitch.Speed) ? pitch.Speed : 1;
-      const semitones = (Number.isFinite(pitch.Pitch) ? pitch.Pitch : 0) +
-        (Number.isFinite(pitch.Cents) ? pitch.Cents / 100 : 0);
-
-      armTimeout(30_000);
-      analyze("Starting instant analysis…");
-      w.postMessage(
-        {
-          l,
-          r,
-          sr: raw.sampleRate,
-          channelCount,
-          speed,
-          semitones,
-        },
-        [l.buffer, r.buffer],
-      );
-    } catch (err) {
-      clearTimer();
-      analyze("");
-      notify(String(err));
-    }
+      })
+      .catch((error) => {
+        if (id !== ticket.current) return;
+        analyze("");
+        notify("Analyzer could not start: " + String(error));
+      });
   }
   useEffect(() => {
     const handle = (ev: KeyboardEvent) => {

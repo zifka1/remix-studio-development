@@ -316,3 +316,6 @@ self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
     });
   }
 };
+
+// Signal only after the worker entry and its BPM/key DSP dependencies have loaded.
+self.postMessage({ type: "ready" });
