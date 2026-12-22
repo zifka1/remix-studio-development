@@ -113,6 +113,7 @@ export default function Home() {
     input = useRef<HTMLInputElement>(null),
     dialog = useRef<HTMLDialogElement>(null),
     worker = useRef<Worker | null>(null),
+    workerTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
     ticket = useRef(0);
   const {
     p,
@@ -131,6 +132,14 @@ export default function Home() {
     erase,
   } = useProject(prefs.autosave, notify);
   useEffect(() => e.subscribe(() => draw((x) => x + 1)), [e]);
+  useEffect(
+    () => () => {
+      if (workerTimer.current) clearTimeout(workerTimer.current);
+      worker.current?.terminate();
+      worker.current = null;
+    },
+    [],
+  );
   const redraw = useCallback(() => draw((x) => x + 1), []),
     browse = () => input.current?.click(),
     close = () => show(""),
@@ -227,27 +236,71 @@ export default function Home() {
     try {
       const b = await render(raw, p.chain, raw.sampleRate);
       if (ticket.current !== id) return;
-      analyze("Analyzing tempo, chroma and levels…");
-      const w = (worker.current = new Worker(
-        new URL("../audio/analysis.worker.ts", import.meta.url),
-        { type: "module" },
-      ));
+
+      const w =
+        worker.current ??
+        new Worker(new URL("../audio/analysis.worker.ts", import.meta.url), {
+          type: "module",
+        });
+      worker.current = w;
+
       w.onmessage = (ev) => {
-        if (id === ticket.current) {
-          report(ev.data);
+        if (id !== ticket.current) return;
+        const message = ev.data as {
+          type?: "progress" | "result" | "error";
+          message?: string;
+          result?: Results;
+        };
+
+        if (message.type === "progress") {
+          analyze(message.message || "Analyzing audio…");
+          return;
+        }
+
+        if (workerTimer.current) clearTimeout(workerTimer.current);
+        workerTimer.current = null;
+
+        if (message.type === "error") {
+          w.terminate();
+          worker.current = null;
+          analyze("");
+          notify("Analysis failed: " + (message.message || "Unknown worker error"));
+          return;
+        }
+
+        if (message.type === "result" && message.result) {
+          report(message.result);
           analyze("");
         }
-        w.terminate();
       };
+
       w.onerror = () => {
-        analyze("");
-        notify("Analysis failed");
+        if (workerTimer.current) clearTimeout(workerTimer.current);
+        workerTimer.current = null;
         w.terminate();
+        worker.current = null;
+        analyze("");
+        notify("Analysis worker crashed. Please try again.");
       };
+
       const l = b.getChannelData(0).slice(),
         r = b.getChannelData(1).slice();
+
+      if (workerTimer.current) clearTimeout(workerTimer.current);
+      workerTimer.current = setTimeout(() => {
+        if (id !== ticket.current) return;
+        w.terminate();
+        worker.current = null;
+        workerTimer.current = null;
+        analyze("");
+        notify("Analysis timed out after 120 seconds. Try a shorter audio file.");
+      }, 120_000);
+
+      analyze("Starting audio analysis…");
       w.postMessage({ l, r, sr: b.sampleRate }, [l.buffer, r.buffer]);
     } catch (err) {
+      if (workerTimer.current) clearTimeout(workerTimer.current);
+      workerTimer.current = null;
       analyze("");
       notify(String(err));
     }
