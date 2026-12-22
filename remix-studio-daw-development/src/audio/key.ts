@@ -39,6 +39,7 @@ type SpectrumFrame = {
 type KeyFrame = {
   time: number;
   chroma: Float64Array;
+  bass: Float64Array;
   rms: number;
 };
 
@@ -256,9 +257,70 @@ function buildChromaWeights(sampleRate: number, tuning: number) {
   return weights;
 }
 
+function createBassChroma(
+  power: Float32Array,
+  sampleRate: number,
+  tuning: number,
+) {
+  const bass = new Float64Array(12);
+  const minBin = Math.max(1, Math.ceil((38 * FFT_SIZE) / sampleRate));
+  const maxBin = Math.min(
+    HALF_SIZE - 1,
+    Math.floor((220 * FFT_SIZE) / sampleRate),
+  );
+
+  let maximum = 0;
+  for (let bin = minBin; bin <= maxBin; bin++) {
+    maximum = Math.max(maximum, Math.sqrt(power[bin]));
+  }
+  if (maximum <= 1e-12) return bass;
+
+  const threshold = maximum * 0.12;
+  for (let bin = minBin; bin <= maxBin; bin++) {
+    const magnitude = Math.sqrt(power[bin]);
+    if (
+      magnitude < threshold ||
+      magnitude < Math.sqrt(power[bin - 1]) ||
+      magnitude <= Math.sqrt(power[bin + 1])
+    ) {
+      continue;
+    }
+
+    const left = Math.log(Math.max(Math.sqrt(power[bin - 1]), 1e-12));
+    const center = Math.log(Math.max(magnitude, 1e-12));
+    const right = Math.log(Math.max(Math.sqrt(power[bin + 1]), 1e-12));
+    const denominator = left - 2 * center + right;
+    const shift = Math.abs(denominator) > 1e-12
+      ? clamp(0.5 * (left - right) / denominator, -0.5, 0.5)
+      : 0;
+    const frequency = ((bin + shift) * sampleRate) / FFT_SIZE;
+    if (frequency <= 0) continue;
+
+    const midi = 69 + 12 * Math.log2(frequency / 440) - tuning;
+    const nearestNote = Math.round(midi);
+    const deviation = Math.abs(midi - nearestNote);
+    if (deviation > 0.42) continue;
+
+    const tuningWeight = Math.exp(-0.5 * (deviation / 0.22) ** 2);
+    const registerWeight = frequency < 110 ? 1.2 : 1;
+    bass[((nearestNote % 12) + 12) % 12] +=
+      magnitude * tuningWeight * registerWeight;
+  }
+
+  let total = 0;
+  for (let pitch = 0; pitch < 12; pitch++) total += bass[pitch];
+  if (total > 1e-12) {
+    for (let pitch = 0; pitch < 12; pitch++) bass[pitch] /= total;
+  }
+
+  return bass;
+}
+
 function createChromaFrames(
   spectra: SpectrumFrame[],
   weights: Float64Array[],
+  sampleRate: number,
+  tuning: number,
 ) {
   const frames: KeyFrame[] = [];
 
@@ -281,7 +343,13 @@ function createChromaFrames(
     if (norm <= 1e-12) continue;
 
     for (let pitch = 0; pitch < 12; pitch++) chroma[pitch] /= norm;
-    frames.push({ time: spectrum.time, chroma, rms: spectrum.rms });
+    const bass = createBassChroma(spectrum.power, sampleRate, tuning);
+    frames.push({
+      time: spectrum.time,
+      chroma,
+      bass,
+      rms: spectrum.rms,
+    });
   }
 
   return frames;
@@ -314,8 +382,11 @@ function correlation(
     : 0;
 }
 
-function scoreKeys(chroma: Float64Array) {
+function scoreKeys(chroma: Float64Array, bass: Float64Array) {
   const candidates: KeyCandidate[] = [];
+  const maxBass = Math.max(...bass);
+  const maxChroma = Math.max(...chroma);
+  const hasBassEvidence = maxBass > 1e-9;
 
   for (let tonic = 0; tonic < 12; tonic++) {
     for (const mode of ["major", "minor"] as const) {
@@ -333,10 +404,21 @@ function scoreKeys(chroma: Float64Array) {
         0.75 * chroma[third] +
         0.35 * chroma[fifth];
 
-      const score =
-        0.68 * profileScore +
-        0.22 * modeEvidence +
-        0.03 * triadSupport;
+      const bassRoot = hasBassEvidence ? bass[tonic] / maxBass : 0;
+      const rootProminence = maxChroma > 1e-9
+        ? chroma[tonic] / maxChroma
+        : 0;
+      // Bass is supporting evidence, not the sole key selector: a dominant
+      // bass note must not override the tonal profile and minor/major thirds.
+      const score = hasBassEvidence
+        ? 0.64 * profileScore +
+          0.20 * modeEvidence +
+          0.09 * bassRoot +
+          0.04 * rootProminence +
+          0.03 * triadSupport
+        : 0.68 * profileScore +
+          0.22 * modeEvidence +
+          0.03 * triadSupport;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
@@ -356,18 +438,23 @@ function analyzeWindow(frames: KeyFrame[]) {
   if (maxRms <= 1e-8) return null;
 
   const chroma = new Float64Array(12);
+  const bass = new Float64Array(12);
   let usedFrames = 0;
 
   for (const frame of frames) {
     if (frame.rms < maxRms * 0.05) continue;
     for (let pitch = 0; pitch < 12; pitch++) {
       chroma[pitch] += frame.chroma[pitch];
+      bass[pitch] += frame.bass[pitch];
     }
     usedFrames++;
   }
 
   if (usedFrames < 3) return null;
-  for (let pitch = 0; pitch < 12; pitch++) chroma[pitch] /= usedFrames;
+  for (let pitch = 0; pitch < 12; pitch++) {
+    chroma[pitch] /= usedFrames;
+    bass[pitch] /= usedFrames;
+  }
 
   const contrast = standardDeviation(chroma);
   const maxPitch = Math.max(...chroma);
@@ -376,7 +463,7 @@ function analyzeWindow(frames: KeyFrame[]) {
   ).length;
   if (contrast < 0.012 || activePitchClasses < 4) return null;
 
-  const candidates = scoreKeys(chroma);
+  const candidates = scoreKeys(chroma, bass);
   const best = candidates[0];
   const runnerUp = candidates[1];
   const margin = Math.max(0, best.score - runnerUp.score);
@@ -494,7 +581,12 @@ export function detectKey(
 
   const tuning = estimateTuning(spectra, sampleRate);
   const chromaWeights = buildChromaWeights(sampleRate, tuning);
-  const frames = createChromaFrames(spectra, chromaWeights);
+  const frames = createChromaFrames(
+    spectra,
+    chromaWeights,
+    sampleRate,
+    tuning,
+  );
   if (frames.length < 3) return empty;
 
   const windowSeconds = Math.min(KEY_WINDOW_SECONDS, duration);
