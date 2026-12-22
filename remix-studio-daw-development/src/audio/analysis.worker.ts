@@ -403,6 +403,49 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     hopLength: 512,
     maxCandidates: 7,
   });
+  const legacyTempo = detectLegacyBpm(left, right, sampleRate);
+
+  let selectedBpm = tempo.bpm ?? legacyTempo.bpm;
+  let selectedBpmConfidence = tempo.confidence;
+  let tempoFamilyAgrees = false;
+
+  if (tempo.bpm && legacyTempo.bpm > 0) {
+    const familyScales = [0.5, 1, 2];
+    tempoFamilyAgrees = familyScales.some(
+      (scale) =>
+        Math.abs(tempo.bpm! * scale - legacyTempo.bpm) /
+          Math.max(1, legacyTempo.bpm) <
+        0.04,
+    );
+
+    if (tempoFamilyAgrees) {
+      // The library may choose double-time while the independent onset
+      // ensemble chooses the tactus (or vice versa). Preserve the level
+      // selected by the existing detector when both agree on the pulse family.
+      selectedBpm = legacyTempo.bpm;
+      selectedBpmConfidence =
+        0.5 * (tempo.confidence + legacyTempo.confidence);
+    } else if (legacyTempo.confidence > tempo.confidence) {
+      selectedBpm = legacyTempo.bpm;
+      selectedBpmConfidence = legacyTempo.confidence;
+    }
+  }
+
+  const tempoCandidateMap = new Map<string, { bpm: number; confidence: number }>();
+  for (const candidate of [
+    ...tempo.candidates,
+    { bpm: legacyTempo.bpm, confidence: legacyTempo.confidence },
+  ]) {
+    if (!(candidate.bpm > 0)) continue;
+    const key = candidate.bpm.toFixed(1);
+    const previous = tempoCandidateMap.get(key);
+    if (!previous || candidate.confidence > previous.confidence) {
+      tempoCandidateMap.set(key, candidate);
+    }
+  }
+  const combinedTempoCandidates = [...tempoCandidateMap.values()]
+    .sort((a, b) => b.confidence - a.confidence)
+    .slice(0, 7);
 
   const profileRuns = runKeyModels(mono, sampleRate, KEY_MODELS, true);
   if (profileRuns.length < 3) {
@@ -452,16 +495,17 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
   );
 
   return {
-    bpm: tempo.bpm ?? 0,
-    bpmConfidence: tempo.confidence,
-    bpmCandidates: tempo.candidates,
+    bpm: selectedBpm ?? 0,
+    bpmConfidence: selectedBpmConfidence,
+    bpmCandidates: combinedTempoCandidates,
     key: winner.name,
     camelot: camelotFor(winner),
     keyAgreement: Math.round((winner.topVotes / profileRuns.length) * 100),
     keyCandidates,
     keyChanges: changes,
     stereoCorrelation: correlation,
-    engine: "libsonare WASM 2.1.0",
+    tempoFamilyAgrees,
+    engine: "libsonare WASM 2.1.0 + dual BPM consensus",
   };
 }
 
