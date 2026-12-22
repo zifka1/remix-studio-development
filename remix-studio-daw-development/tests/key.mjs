@@ -11,6 +11,72 @@ const noteNames = [
   "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 
+function makeDominantHeavyMinorProgression(sampleRate) {
+  const progression = [
+    { root: 3, intervals: [0, 3, 7], seconds: 4 },
+    { root: 11, intervals: [0, 4, 7], seconds: 3 },
+    { root: 6, intervals: [0, 4, 7], seconds: 3 },
+    { root: 8, intervals: [0, 3, 7], seconds: 3 },
+    { root: 10, intervals: [0, 4, 7], seconds: 8 },
+    { root: 3, intervals: [0, 3, 7], seconds: 9 },
+  ];
+  const length = Math.floor(
+    sampleRate * progression.reduce((sum, part) => sum + part.seconds, 0),
+  );
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const melody = [3, 5, 6, 8, 10, 2, 1];
+
+  let offset = 0;
+  for (let chordIndex = 0; chordIndex < progression.length; chordIndex++) {
+    const part = progression[chordIndex];
+    const partLength = Math.floor(sampleRate * part.seconds);
+    const midiNotes = [
+      36 + part.root,
+      48 + part.root,
+      ...part.intervals.map((interval) => 60 + part.root + interval),
+      ...part.intervals.map((interval) => 72 + part.root + interval),
+    ];
+
+    for (let i = 0; i < partLength; i++) {
+      const t = i / sampleRate;
+      const fade = Math.min(
+        1,
+        t * 18,
+        Math.max(0, ((partLength - i) / sampleRate) * 12),
+      );
+      let value = 0;
+
+      for (let noteIndex = 0; noteIndex < midiNotes.length; noteIndex++) {
+        const frequency =
+          440 * 2 ** ((midiNotes[noteIndex] - 69) / 12);
+        const amplitude = noteIndex < 2 ? 0.24 : 0.12;
+        for (let harmonic = 1; harmonic <= 4; harmonic++) {
+          value +=
+            (amplitude / harmonic ** 1.25) *
+            Math.sin(
+              2 * Math.PI * frequency * harmonic * t +
+                noteIndex * 0.73 + chordIndex * 0.31,
+            );
+        }
+      }
+
+      const melodyNote =
+        72 + melody[Math.floor(t * 2.5 + chordIndex) % melody.length];
+      const melodyFrequency = 440 * 2 ** ((melodyNote - 69) / 12);
+      value += 0.08 * Math.sin(2 * Math.PI * melodyFrequency * t);
+
+      const sample = value * fade * 0.3;
+      left[offset + i] = sample;
+      right[offset + i] = sample;
+    }
+
+    offset += partLength;
+  }
+
+  return { left, right };
+}
+
 function makeProgression(
   tonic,
   mode,
@@ -111,6 +177,21 @@ try {
       });
     }
   }
+
+  // A D-sharp-minor progression with an extended A-sharp-major dominant
+  // must remain D-sharp minor rather than mistaking V for the tonic.
+  const dominantHeavyMinor = makeDominantHeavyMinorProgression(48000);
+  const dominantHeavyResult = detectKey(
+    dominantHeavyMinor.left,
+    dominantHeavyMinor.right,
+    48000,
+  );
+  assert.equal(
+    dominantHeavyResult.key,
+    "E♭ minor",
+    "Expected E♭ minor despite an extended A♯ major dominant, got " +
+      dominantHeavyResult.key,
+  );
 
   // The tuning estimator must compensate for a track shifted by +28 cents.
   const detuned = makeProgression(3, "minor", 48000, 10, false, 0.28);
