@@ -465,10 +465,15 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
   const supportingEstimates = estimates.filter((estimate) =>
     sameTempoFamily(estimate.bpm, selectedBpm),
   );
-  const selectedBpmConfidence = supportingEstimates.length
-    ? supportingEstimates.reduce((sum, estimate) => sum + estimate.confidence, 0) /
-      supportingEstimates.length
-    : 0;
+  // Keep pulse confidence tied to one estimator. Beat stability and profile
+  // agreement are separate evidence dimensions, not interchangeable scores.
+  const confidenceEstimate =
+    supportingEstimates.find((estimate) => estimate.source === "onset-ensemble") ??
+    supportingEstimates.find((estimate) => estimate.source === "tempogram");
+  const selectedBpmConfidence = confidenceEstimate?.confidence ?? 0;
+  const tempoMethodAgreement = Math.round(
+    (supportingEstimates.length / Math.max(1, estimates.length)) * 100,
+  );
 
   const tempoCandidateMap = new Map<string, { bpm: number; confidence: number }>();
   for (const candidate of [
@@ -545,6 +550,7 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     keyChanges: changes,
     stereoCorrelation: correlation,
     tempoFamilyAgrees: supportingEstimates.length >= 2,
+    tempoMethodAgreement,
     beatRegularity: rhythm.patternRegularity ?? 0,
     tempoStability: rhythm.tempoStability ?? 0,
     engine: "libsonare WASM 2.1.0 + three-method rhythm consensus",
@@ -620,6 +626,9 @@ self.onmessage = async ({
       : "—",
     "Half / double": displayedBpm ? half + " / " + double : "—",
     "BPM candidates": alternatives || "—",
+    "Tempo method agreement": analysis
+      ? fmt(analysis.tempoMethodAgreement, "%")
+      : "Legacy fallback",
     "Beat regularity": analysis
       ? fmt(analysis.beatRegularity * 100, "%")
       : "—",
