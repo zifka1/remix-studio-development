@@ -386,6 +386,64 @@ function createChromaFrames(
   return frames;
 }
 
+/**
+ * Detects a sustained bass pedal that stays present while the harmony changes.
+ * Its harmonic series can dominate the full-band chroma and make the pedal's
+ * relative major/minor look like the tonic. We suppress only the pitch-class
+ * evidence that is persistently present in the bass register; chord changes,
+ * upper-register notes, cadence evidence and non-pedal bass movement remain.
+ */
+function suppressPersistentBassPedal(frames: KeyFrame[]) {
+  if (frames.length < 6) return;
+
+  const presence = new Float64Array(12);
+  let activeFrames = 0;
+
+  for (const frame of frames) {
+    let maximum = 0;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      maximum = Math.max(maximum, frame.bass[pitch]);
+    }
+    if (maximum < 1e-6) continue;
+
+    activeFrames++;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      if (frame.bass[pitch] >= Math.max(0.18, maximum * 0.52)) {
+        presence[pitch]++;
+      }
+    }
+  }
+
+  if (activeFrames < 6) return;
+
+  const suppression = new Float64Array(12);
+  for (let pitch = 0; pitch < 12; pitch++) {
+    const persistence = presence[pitch] / activeFrames;
+    // Only a note that is present through most of the arrangement qualifies
+    // as a pedal. A recurring tonic chord (typically under half the frames)
+    // therefore keeps its full pitch-class evidence.
+    suppression[pitch] = persistence >= 0.62
+      ? clamp((persistence - 0.52) / 0.40, 0, 0.72)
+      : 0;
+  }
+
+  if (Math.max(...suppression) < 0.08) return;
+
+  for (const frame of frames) {
+    let normSquared = 0;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      frame.chroma[pitch] *= 1 - suppression[pitch];
+      normSquared += frame.chroma[pitch] ** 2;
+    }
+
+    const norm = Math.sqrt(normSquared);
+    if (norm <= 1e-12) continue;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      frame.chroma[pitch] /= norm;
+    }
+  }
+}
+
 function correlation(
   chroma: Float64Array,
   profile: readonly number[],
@@ -782,6 +840,10 @@ export function detectKey(
     tuning,
   );
   if (frames.length < 3) return empty;
+
+  // Remove duplicated evidence from sustained low-note pedals before building
+  // whole-track and local key profiles.
+  suppressPersistentBassPedal(frames);
 
   const windowSeconds = Math.min(KEY_WINDOW_SECONDS, duration);
   const stepSeconds = Math.min(KEY_WINDOW_STEP_SECONDS, windowSeconds / 2);
