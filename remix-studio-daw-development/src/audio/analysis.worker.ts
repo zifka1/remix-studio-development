@@ -342,7 +342,8 @@ async function analyzeStableKeyChanges(
   const windowSec = 30;
   const stepSec = windowSec;
   const lastStart = Math.max(0, duration - windowSec);
-  const intervals = Math.min(5, Math.max(1, Math.ceil(lastStart / windowSec)));
+  const minimumIntervals = lastStart >= windowSec ? 2 : 1;
+  const intervals = Math.min(5, Math.max(minimumIntervals, Math.ceil(lastStart / windowSec)));
   const starts = Array.from({ length: intervals + 1 }, (_, index) =>
     Math.round((lastStart * index) / intervals),
   );
