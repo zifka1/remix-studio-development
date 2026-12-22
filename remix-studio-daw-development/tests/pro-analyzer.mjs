@@ -15,8 +15,8 @@ const wasmBinary = Uint8Array.from(wasmBytes).buffer;
 await init({ moduleFactory, wasmBinary });
 
 const noteNames = [
-  "C", "C♯", "D", "E♭", "E", "F",
-  "F♯", "G", "A♭", "A", "B♭", "B",
+  "C", "C#", "D", "D#", "E", "F",
+  "F#", "G", "G#", "A", "A#", "B",
 ];
 
 const profiles = [
