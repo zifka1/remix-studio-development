@@ -26,13 +26,15 @@ const PROFILES = {
  * dependence on one corpus' note-frequency statistics.
  */
 const TEMPERLEY_PROFILES = {
+  // Temperley's empirical scale-degree probabilities, transposed from C.
+  // Source: David Temperley, "A Bayesian Key-Finding Model" (2005).
   major: [
-    5, 2, 3.5, 2, 4.5, 4,
-    2, 4.5, 2, 3.5, 1.5, 4,
+    0.748, 0.060, 0.488, 0.082, 0.670, 0.460,
+    0.096, 0.715, 0.104, 0.366, 0.057, 0.400,
   ],
   minor: [
-    5, 2, 3.5, 4.5, 2, 4,
-    2, 4.5, 3.5, 2, 1.5, 4,
+    0.712, 0.084, 0.474, 0.618, 0.049, 0.460,
+    0.060, 0.747, 0.404, 0.067, 0.133, 0.330,
   ],
 };
 
@@ -429,7 +431,9 @@ function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
     ? frame.bass[root] / bassTotal
     : 0;
 
-  return clamp(0.8 * chromaSupport + 0.2 * bassSupport, 0, 1);
+  // Bass is supporting evidence only: kick/sub energy can strongly favor
+  // one pitch class without establishing the song's harmonic tonic.
+  return clamp(0.9 * chromaSupport + 0.1 * bassSupport, 0, 1);
 }
 
 /**
@@ -525,8 +529,10 @@ function scoreKeys(
         TEMPERLEY_PROFILES[mode],
         tonic,
       );
+      // Krumhansl remains the primary profile; Temperley's corpus-derived
+      // probabilities provide a smaller independent correction.
       const profileScore =
-        0.55 * krumhanslScore + 0.45 * temperleyScore;
+        0.70 * krumhanslScore + 0.30 * temperleyScore;
       const majorThird = chroma[(tonic + 4) % 12];
       const minorThird = chroma[(tonic + 3) % 12];
       const thirdTotal = majorThird + minorThird + 1e-9;
@@ -598,14 +604,14 @@ function scoreKeys(
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
-        ? 0.57 * profileScore +
+        ? 0.70 * profileScore +
           0.17 * modeEvidence +
-          0.12 * bassRoot +
-          0.055 * rootProminence +
-          0.035 * triadSupport
-        : 0.62 * profileScore +
-          0.19 * modeEvidence +
-          0.035 * triadSupport) + functionalEvidence;
+          0.06 * bassRoot +
+          0.02 * rootProminence +
+          0.045 * triadSupport
+        : 0.72 * profileScore +
+          0.23 * modeEvidence +
+          0.045 * triadSupport) + functionalEvidence;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
@@ -818,6 +824,26 @@ export function detectKey(
   let confidenceTotal = 0;
   let marginTotal = 0;
   let frameTotal = 0;
+
+  // The whole-track estimate anchors the primary key. Overlapping short
+  // windows still report local changes, but a barely winning local window
+  // cannot overturn stronger evidence accumulated across the complete song.
+  const globalResult = analyzeWindow(frames);
+  if (globalResult) {
+    const quality = 0.25 + 0.75 * globalResult.confidence;
+    const fit = clamp((globalResult.profile + 0.1) / 0.8, 0, 1);
+    const weight =
+      duration * 0.75 * quality * (0.5 + 0.5 * fit);
+
+    support.set(
+      globalResult.key,
+      (support.get(globalResult.key) || 0) + weight,
+    );
+    totalSupport += weight;
+    confidenceTotal += globalResult.confidence * weight;
+    marginTotal += globalResult.margin * weight;
+    frameTotal += globalResult.frames;
+  }
 
   for (const segment of windows) {
     const quality = 0.25 + 0.75 * segment.confidence;

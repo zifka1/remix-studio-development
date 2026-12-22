@@ -154,7 +154,13 @@ function makeDominantHeavyMinorProgression(sampleRate, tonic = 3) {
   return { left, right };
 }
 
-function makeDiverseProgression(tonic, mode, sampleRate, seconds = 18) {
+function makeDiverseProgression(
+  tonic,
+  mode,
+  sampleRate,
+  seconds = 18,
+  bassPedalOffset = 0,
+) {
   const majorScale = [0, 2, 4, 5, 7, 9, 11];
   const minorScale = [0, 2, 3, 5, 7, 8, 10];
   const scale = mode === "major" ? majorScale : minorScale;
@@ -180,6 +186,9 @@ function makeDiverseProgression(tonic, mode, sampleRate, seconds = 18) {
       const fade = Math.min(1, t * 14, Math.max(0, ((to - i) / sampleRate) * 9));
       const beatPulse = 0.78 + 0.22 * Math.sin(2 * Math.PI * 2.0 * t) ** 2;
       const notes = [
+        ...(bassPedalOffset
+          ? [36 + ((tonic + bassPedalOffset) % 12)]
+          : []),
         36 + root,
         48 + root,
         ...chordIntervals.map((interval) => 60 + root + interval),
@@ -338,6 +347,31 @@ try {
     }
   }
 
+  // A persistent non-tonic bass pedal must not overpower the full harmonic
+  // context. Exercise all 24 keys, rotating the pedal with the tonic.
+  const pedalResults = [];
+  for (const mode of ["major", "minor"]) {
+    for (let tonic = 0; tonic < 12; tonic++) {
+      const sampleRate = tonic % 2 ? 48000 : 44100;
+      const pedalOffset = mode === "minor" ? 8 : 9;
+      const pedal = makeDiverseProgression(
+        tonic,
+        mode,
+        sampleRate,
+        18,
+        pedalOffset,
+      );
+      const result = detectKey(pedal.left, pedal.right, sampleRate);
+      const expected = noteNames[tonic] + " " + mode;
+      assert.equal(
+        result.key,
+        expected,
+        "Bass-pedal arrangement expected " + expected + ", got " + result.key,
+      );
+      pedalResults.push(expected);
+    }
+  }
+
   // A D-sharp-minor progression with an extended A-sharp-major dominant
   // must remain D-sharp minor rather than mistaking V for the tonic.
   const dominantHeavyMinor = makeDominantHeavyMinorProgression(48000);
@@ -449,6 +483,7 @@ try {
     keyCases: results,
     majorMinorCases: results.length,
     diverseArrangementCases: diverseResults.length,
+    bassPedalCases: pedalResults.length,
     detunedEFlatMinor: "PASS",
     silence: "PASS",
     shortAudio: "PASS",
