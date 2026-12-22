@@ -382,11 +382,100 @@ function correlation(
     : 0;
 }
 
-function scoreKeys(chroma: Float64Array, bass: Float64Array) {
+function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
+  const third = (root + thirdInterval) % 12;
+  const fifth = (root + 7) % 12;
+  const maxChroma = Math.max(...frame.chroma);
+  if (maxChroma <= 1e-12) return 0;
+
+  const chromaSupport =
+    (0.42 * frame.chroma[root] +
+      0.33 * frame.chroma[third] +
+      0.25 * frame.chroma[fifth]) /
+    maxChroma;
+
+  let bassTotal = 0;
+  for (let pitch = 0; pitch < 12; pitch++) bassTotal += frame.bass[pitch];
+  const bassSupport = bassTotal > 1e-12
+    ? frame.bass[root] / bassTotal
+    : 0;
+
+  return clamp(0.8 * chromaSupport + 0.2 * bassSupport, 0, 1);
+}
+
+/**
+ * Measures a minor-key V-to-i resolution. The same dominant major triad
+ * can look like a major tonic when chroma is averaged without its context.
+ * A real V-to-i movement changes from the dominant chord to the minor tonic.
+ */
+function minorCadenceEvidence(frames: KeyFrame[], tonic: number) {
+  if (frames.length < 4) return 0;
+
+  const dominant = (tonic + 7) % 12;
+  const dominantStrength = new Float64Array(frames.length);
+  const tonicStrength = new Float64Array(frames.length);
+
+  for (let i = 0; i < frames.length; i++) {
+    dominantStrength[i] = chordSupport(frames[i], dominant, 4);
+    tonicStrength[i] = chordSupport(frames[i], tonic, 3);
+  }
+
+  const transitions: number[] = [];
+
+  for (let from = 0; from < frames.length - 1; from++) {
+    const sourceContrast =
+      dominantStrength[from] - tonicStrength[from];
+    if (sourceContrast < 0.04) continue;
+
+    let bestFrom = 0;
+    for (let to = from + 1; to < frames.length; to++) {
+      const elapsed = frames[to].time - frames[from].time;
+      if (elapsed > 3) break;
+      if (elapsed < 0.12) continue;
+
+      const targetContrast =
+        tonicStrength[to] - dominantStrength[to];
+      if (targetContrast < 0.04) continue;
+
+      const sourceQuality = clamp(sourceContrast / 0.28, 0, 1);
+      const targetQuality = clamp(targetContrast / 0.28, 0, 1);
+      const bassFrom = clamp(frames[from].bass[dominant] * 12, 0, 1);
+      const bassTo = clamp(frames[to].bass[tonic] * 12, 0, 1);
+      const bassQuality =
+        0.65 + 0.35 * Math.sqrt(bassFrom * bassTo);
+      const transition =
+        Math.sqrt(sourceQuality * targetQuality) * bassQuality;
+
+      bestFrom = Math.max(bestFrom, transition);
+    }
+
+    if (bestFrom > 0) transitions.push(bestFrom);
+  }
+
+  if (!transitions.length) return 0;
+
+  transitions.sort((a, b) => b - a);
+  const top = transitions.slice(0, 3);
+  const averageTop =
+    top.reduce((sum, value) => sum + value, 0) / top.length;
+
+  return clamp(0.75 * top[0] + 0.25 * averageTop, 0, 1);
+}
+
+function scoreKeys(
+  chroma: Float64Array,
+  bass: Float64Array,
+  frames: KeyFrame[],
+) {
   const candidates: KeyCandidate[] = [];
   const maxBass = Math.max(...bass);
   const maxChroma = Math.max(...chroma);
   const hasBassEvidence = maxBass > 1e-9;
+
+  const cadenceByMinorTonic = new Float64Array(12);
+  for (let tonic = 0; tonic < 12; tonic++) {
+    cadenceByMinorTonic[tonic] = minorCadenceEvidence(frames, tonic);
+  }
 
   for (let tonic = 0; tonic < 12; tonic++) {
     for (const mode of ["major", "minor"] as const) {
@@ -408,9 +497,28 @@ function scoreKeys(chroma: Float64Array, bass: Float64Array) {
       const rootProminence = maxChroma > 1e-9
         ? chroma[tonic] / maxChroma
         : 0;
+      let tonicChordEvidence = 0;
+      for (const frame of frames) {
+        tonicChordEvidence += chordSupport(
+          frame,
+          tonic,
+          mode === "major" ? 4 : 3,
+        );
+      }
+      tonicChordEvidence /= Math.max(1, frames.length);
+
+      // If a major candidate is actually the V chord of a minor key, a
+      // following V-to-i resolution is evidence against treating it as tonic.
+      const relatedMinorTonic = (tonic + 5) % 12;
+      const cadenceEvidence = mode === "minor"
+        ? cadenceByMinorTonic[tonic]
+        : cadenceByMinorTonic[relatedMinorTonic];
+      const functionalEvidence =
+        (mode === "minor" ? 0.17 : -0.17) * cadenceEvidence +
+        0.035 * tonicChordEvidence;
       // Bass is supporting evidence, not the sole key selector: a dominant
       // bass note must not override the tonal profile and minor/major thirds.
-      const score = hasBassEvidence
+      const score = (hasBassEvidence
         ? 0.64 * profileScore +
           0.20 * modeEvidence +
           0.09 * bassRoot +
@@ -418,7 +526,7 @@ function scoreKeys(chroma: Float64Array, bass: Float64Array) {
           0.03 * triadSupport
         : 0.68 * profileScore +
           0.22 * modeEvidence +
-          0.03 * triadSupport;
+          0.03 * triadSupport) + functionalEvidence;
 
       candidates.push({
         key: NOTE_NAMES[tonic] + " " + mode,
@@ -463,7 +571,7 @@ function analyzeWindow(frames: KeyFrame[]) {
   ).length;
   if (contrast < 0.012 || activePitchClasses < 4) return null;
 
-  const candidates = scoreKeys(chroma, bass);
+  const candidates = scoreKeys(chroma, bass, frames);
   const best = candidates[0];
   const runnerUp = candidates[1];
   const margin = Math.max(0, best.score - runnerUp.score);
