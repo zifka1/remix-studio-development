@@ -11,21 +11,21 @@ const noteNames = [
   "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 
-function makeDominantHeavyMinorProgression(sampleRate) {
+function makeDominantHeavyMinorProgression(sampleRate, tonic = 3) {
   const progression = [
-    { root: 3, intervals: [0, 3, 7], seconds: 4 },
-    { root: 11, intervals: [0, 4, 7], seconds: 3 },
-    { root: 6, intervals: [0, 4, 7], seconds: 3 },
-    { root: 8, intervals: [0, 3, 7], seconds: 3 },
-    { root: 10, intervals: [0, 4, 7], seconds: 8 },
-    { root: 3, intervals: [0, 3, 7], seconds: 9 },
+    { root: tonic, intervals: [0, 3, 7], seconds: 4 },
+    { root: (tonic + 8) % 12, intervals: [0, 4, 7], seconds: 3 },
+    { root: (tonic + 3) % 12, intervals: [0, 4, 7], seconds: 3 },
+    { root: (tonic + 5) % 12, intervals: [0, 3, 7], seconds: 3 },
+    { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 8 },
+    { root: tonic, intervals: [0, 3, 7], seconds: 9 },
   ];
   const length = Math.floor(
     sampleRate * progression.reduce((sum, part) => sum + part.seconds, 0),
   );
   const left = new Float32Array(length);
   const right = new Float32Array(length);
-  const melody = [3, 5, 6, 8, 10, 2, 1];
+  const melody = [0, 2, 3, 5, 7, 11, 10].map((note) => (tonic + note) % 12);
 
   let offset = 0;
   for (let chordIndex = 0; chordIndex < progression.length; chordIndex++) {
@@ -191,6 +191,21 @@ try {
     "E♭ minor",
     "Expected E♭ minor despite an extended A♯ major dominant, got " +
       dominantHeavyResult.key,
+  );
+
+  // The same dominant-heavy progression transposed to C-sharp minor must
+  // not be mistaken for its G-sharp-major dominant.
+  const cSharpMinor = makeDominantHeavyMinorProgression(48000, 1);
+  const cSharpMinorResult = detectKey(
+    cSharpMinor.left,
+    cSharpMinor.right,
+    48000,
+  );
+  assert.equal(
+    cSharpMinorResult.key,
+    "C♯ minor",
+    "Expected C♯ minor despite an extended G♯ major dominant, got " +
+      cSharpMinorResult.key,
   );
 
   // The tuning estimator must compensate for a track shifted by +28 cents.
