@@ -32,9 +32,11 @@ function makeDominantHeavyMajorProgression(
   );
   const left = new Float32Array(length);
   const right = new Float32Array(length);
-  const melody = includeBlueNote
-    ? [0, 2, 3, 4, 5, 7, 9, 11]
-    : [0, 2, 4, 5, 7, 9, 11];
+  const melody = (
+    includeBlueNote
+      ? [0, 2, 3, 4, 5, 7, 9, 11]
+      : [0, 2, 4, 5, 7, 9, 11]
+  ).map((note) => (tonic + note) % 12);
 
   let offset = 0;
   for (let chordIndex = 0; chordIndex < progression.length; chordIndex++) {
