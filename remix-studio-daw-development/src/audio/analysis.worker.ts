@@ -4,6 +4,7 @@ import { detectBpm as detectLegacyBpm } from "./bpm";
 import { detectKey as detectLegacyKey } from "./key";
 import {
   analyzeBpm,
+  analyzeRhythm,
   detectChords,
   detectKeyCandidates,
   init as initSonare,
@@ -403,37 +404,76 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     hopLength: 512,
     maxCandidates: 7,
   });
+  const rhythm = analyzeRhythm(mono, sampleRate, {
+    bpmMin: 50,
+    bpmMax: 220,
+    startBpm: 120,
+    nFft: 4096,
+    hopLength: 512,
+  });
   const legacyTempo = detectLegacyBpm(left, right, sampleRate);
 
-  let selectedBpm = tempo.bpm ?? legacyTempo.bpm;
-  let selectedBpmConfidence = tempo.confidence;
-  let tempoFamilyAgrees = false;
+  const estimates = [
+    { bpm: tempo.bpm ?? 0, confidence: tempo.confidence, source: "tempogram" },
+    {
+      bpm: rhythm.bpm ?? 0,
+      confidence: rhythm.tempoStability ?? rhythm.patternRegularity ?? 0.5,
+      source: "beat-tracker",
+    },
+    {
+      bpm: legacyTempo.bpm,
+      confidence: legacyTempo.confidence,
+      source: "onset-ensemble",
+    },
+  ].filter((estimate) => estimate.bpm > 0);
 
-  if (tempo.bpm && legacyTempo.bpm > 0) {
-    const familyScales = [0.5, 1, 2];
-    tempoFamilyAgrees = familyScales.some(
+  const sameTempoFamily = (a: number, b: number) =>
+    [0.5, 1, 2].some(
       (scale) =>
-        Math.abs(tempo.bpm! * scale - legacyTempo.bpm) /
-          Math.max(1, legacyTempo.bpm) <
-        0.04,
+        Math.abs(a * scale - b) / Math.max(1, b) < 0.04,
     );
 
-    if (tempoFamilyAgrees) {
-      // The library may choose double-time while the independent onset
-      // ensemble chooses the tactus (or vice versa). Preserve the level
-      // selected by the existing detector when both agree on the pulse family.
-      selectedBpm = legacyTempo.bpm;
-      selectedBpmConfidence =
-        0.5 * (tempo.confidence + legacyTempo.confidence);
-    } else if (legacyTempo.confidence > tempo.confidence) {
-      selectedBpm = legacyTempo.bpm;
-      selectedBpmConfidence = legacyTempo.confidence;
-    }
-  }
+  const familyScores = estimates.map((candidate) => ({
+    ...candidate,
+    support: estimates.filter((other) =>
+      sameTempoFamily(candidate.bpm, other.bpm),
+    ).length,
+  }));
+
+  familyScores.sort(
+    (a, b) =>
+      b.support - a.support ||
+      b.confidence - a.confidence,
+  );
+
+  const winningTempo = familyScores[0];
+  const legacyMatches = winningTempo
+    ? estimates.some(
+        (estimate) =>
+          estimate.source === "onset-ensemble" &&
+          sameTempoFamily(estimate.bpm, winningTempo.bpm),
+      )
+    : false;
+
+  // For a half/double-time tie, keep the tactus selected by the independent
+  // onset ensemble; otherwise prefer the estimate supported by the most
+  // independent rhythm methods.
+  const selectedBpm = legacyMatches
+    ? legacyTempo.bpm
+    : winningTempo?.bpm ?? legacyTempo.bpm;
+
+  const supportingEstimates = estimates.filter((estimate) =>
+    sameTempoFamily(estimate.bpm, selectedBpm),
+  );
+  const selectedBpmConfidence = supportingEstimates.length
+    ? supportingEstimates.reduce((sum, estimate) => sum + estimate.confidence, 0) /
+      supportingEstimates.length
+    : 0;
 
   const tempoCandidateMap = new Map<string, { bpm: number; confidence: number }>();
   for (const candidate of [
     ...tempo.candidates,
+    ...(rhythm.bpm ? [{ bpm: rhythm.bpm, confidence: rhythm.tempoStability ?? rhythm.patternRegularity ?? 0.5 }] : []),
     { bpm: legacyTempo.bpm, confidence: legacyTempo.confidence },
   ]) {
     if (!(candidate.bpm > 0)) continue;
@@ -504,8 +544,10 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     keyCandidates,
     keyChanges: changes,
     stereoCorrelation: correlation,
-    tempoFamilyAgrees,
-    engine: "libsonare WASM 2.1.0 + dual BPM consensus",
+    tempoFamilyAgrees: supportingEstimates.length >= 2,
+    beatRegularity: rhythm.patternRegularity ?? 0,
+    tempoStability: rhythm.tempoStability ?? 0,
+    engine: "libsonare WASM 2.1.0 + three-method rhythm consensus",
   };
 }
 
@@ -578,6 +620,12 @@ self.onmessage = async ({
       : "—",
     "Half / double": displayedBpm ? half + " / " + double : "—",
     "BPM candidates": alternatives || "—",
+    "Beat regularity": analysis
+      ? fmt(analysis.beatRegularity * 100, "%")
+      : "—",
+    "Tempo stability": analysis
+      ? fmt(analysis.tempoStability * 100, "%")
+      : "—",
     "Estimated key": keyName || "—",
     "Camelot key": camelot || "—",
     "Key model agreement": keyName ? keyAgreement + "%" : "—",
