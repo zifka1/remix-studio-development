@@ -158,11 +158,28 @@ function percentile(sorted: number[], p: number) {
  * @param measureTruePeak Set false for tests that only exercise loudness/LRA.
  *                        Production analysis should leave this enabled.
  */
+function measureTruePeakValue(
+  left: Float32Array,
+  right: Float32Array,
+  channelCount: 1 | 2,
+) {
+  if (left.length !== right.length)
+    throw new Error("Left and right audio buffers must have equal lengths.");
+
+  return toDbtp(
+    Math.max(
+      channelTruePeak(left),
+      channelCount === 2 ? channelTruePeak(right) : 0,
+    ),
+  );
+}
+
 export function measureLoudness(
   left: Float32Array,
   right: Float32Array,
   sampleRate: number,
   measureTruePeak = true,
+  channelCount: 1 | 2 = 2,
 ): LoudnessMetrics {
   if (!(sampleRate > 0) || !Number.isFinite(sampleRate))
     throw new Error("A valid audio sample rate is required.");
@@ -171,11 +188,11 @@ export function measureLoudness(
 
   // True peak and the caller's sample-peak/RMS readings must use unweighted PCM.
   const truePeak = measureTruePeak
-    ? toDbtp(Math.max(channelTruePeak(left), channelTruePeak(right)))
+    ? measureTruePeakValue(left, right, channelCount)
     : Number.NEGATIVE_INFINITY;
 
   applyKWeighting(left, sampleRate);
-  applyKWeighting(right, sampleRate);
+  if (channelCount === 2) applyKWeighting(right, sampleRate);
 
   const frameSize = Math.max(1, Math.round(sampleRate * FRAME_SECONDS));
   const frameCount = Math.floor(left.length / frameSize);
@@ -188,7 +205,8 @@ export function measureLoudness(
     let energy = 0;
 
     for (let i = start; i < end; i++)
-      energy += left[i] * left[i] + right[i] * right[i];
+      energy += left[i] * left[i] +
+        (channelCount === 2 ? right[i] * right[i] : 0);
 
     prefix[frame + 1] = prefix[frame] + energy / frameSize;
   }
