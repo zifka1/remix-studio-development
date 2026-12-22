@@ -284,15 +284,30 @@ function clock(seconds: number) {
   return String(minutes).padStart(2, "0") + ":" + String(whole % 60).padStart(2, "0");
 }
 
-function runKeyModels(
+function reportProgress(message: string) {
+  self.postMessage({ type: "progress", message });
+}
+
+function yieldToWorker(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+async function runKeyModels(
   samples: Float32Array,
   sampleRate: number,
   models: ProfileModel[],
   useHpss: boolean,
+  options: { nFft?: number; hopLength?: number; stage?: string } = {},
 ) {
   const runs: Array<{ name: string; candidates: KeyCandidateResult[] }> = [];
 
-  for (const model of models) {
+  for (let index = 0; index < models.length; index++) {
+    const model = models[index];
+    if (options.stage) {
+      reportProgress(`${options.stage} · ${index + 1}/${models.length}`);
+      await yieldToWorker();
+    }
+
     try {
       const candidates = detectKeyCandidates(samples, sampleRate, {
         ...(model.profile ? { profile: model.profile } : {}),
@@ -301,8 +316,8 @@ function runKeyModels(
         useHpss,
         loudnessWeighted: false,
         chromaHighPassHz: 70,
-        nFft: 4096,
-        hopLength: 512,
+        nFft: options.nFft ?? 4096,
+        hopLength: options.hopLength ?? 512,
         tuningCents: "auto",
       });
 
@@ -316,7 +331,7 @@ function runKeyModels(
   return runs;
 }
 
-function analyzeStableKeyChanges(
+async function analyzeStableKeyChanges(
   samples: Float32Array,
   sampleRate: number,
   duration: number,
@@ -325,14 +340,13 @@ function analyzeStableKeyChanges(
   if (duration < 45) return "Track too short for reliable key-change tracking";
 
   const windowSec = 30;
-  const stepSec = 15;
+  const stepSec = windowSec;
   const lastStart = Math.max(0, duration - windowSec);
-  const starts: number[] = [];
-
-  for (let start = 0; start <= lastStart; start += stepSec) starts.push(start);
-  if (!starts.length || starts[starts.length - 1] !== lastStart) {
-    starts.push(lastStart);
-  }
+  const minimumIntervals = lastStart >= windowSec ? 2 : 1;
+  const intervals = Math.min(5, Math.max(minimumIntervals, Math.ceil(lastStart / windowSec)));
+  const starts = Array.from({ length: intervals + 1 }, (_, index) =>
+    Math.round((lastStart * index) / intervals),
+  );
 
   const windows: Array<{ start: number; end: number; key: string; support: number }> = [];
 
@@ -343,7 +357,11 @@ function analyzeStableKeyChanges(
     const segment = samples.subarray(from, to);
     if (segment.length < sampleRate * 12) continue;
 
-    const runs = runKeyModels(segment, sampleRate, LOCAL_MODELS, true);
+    const runs = await runKeyModels(segment, sampleRate, LOCAL_MODELS, false, {
+      nFft: 4096,
+      hopLength: 1024,
+      stage: "Checking stable key changes",
+    });
     if (runs.length < 2) continue;
 
     const ranked = rankKeyCandidates(runs);
@@ -394,9 +412,11 @@ function analyzeStableKeyChanges(
     .join(" · ");
 }
 
-function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: number) {
+async function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: number) {
   const { mono, correlation } = makeAnalysisMono(left, right);
 
+  reportProgress("Analyzing tempo…");
+  await yieldToWorker();
   const tempo = analyzeBpm(mono, sampleRate, {
     bpmMin: 50,
     bpmMax: 220,
@@ -492,7 +512,10 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     .sort((a, b) => b.confidence - a.confidence)
     .slice(0, 7);
 
-  const profileRuns = runKeyModels(mono, sampleRate, KEY_MODELS, true);
+  reportProgress("Comparing musical key profiles…");
+  const profileRuns = await runKeyModels(mono, sampleRate, KEY_MODELS, true, {
+    stage: "Comparing musical key profiles",
+  });
   if (profileRuns.length < 3) {
     throw new Error("Not enough independent key-profile results were produced.");
   }
@@ -501,14 +524,22 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
 
   let chords: ChordResult[] = [];
   try {
-    const chordResult = detectChords(mono, sampleRate, {
-      minDurationSec: 0.45,
+    reportProgress("Checking harmonic structure…");
+    await yieldToWorker();
+    // Chord recognition is a tie-breaker, not the primary key detector.
+    // A representative central excerpt avoids running the expensive CQT/HMM
+    // pass over an entire multi-minute master.
+    const chordWindowSamples = Math.min(mono.length, sampleRate * 75);
+    const chordStart = Math.max(0, Math.floor((mono.length - chordWindowSamples) / 2));
+    const chordExcerpt = mono.subarray(chordStart, chordStart + chordWindowSamples);
+    const chordResult = detectChords(chordExcerpt, sampleRate, {
+      minDurationSec: 0.5,
       smoothingWindowSec: 1.5,
       threshold: 0.46,
       useTriadsOnly: false,
-      useBeatSync: true,
+      useBeatSync: false,
       useHmm: true,
-      hmmBeamWidth: 32,
+      hmmBeamWidth: 16,
       chromaMethod: "cqt",
       detectInversions: true,
       tuningCents: "auto",
@@ -532,7 +563,9 @@ function analyzeWithSonare(left: Float32Array, right: Float32Array, sampleRate: 
     .join(" · ");
 
   const duration = mono.length / sampleRate;
-  const changes = analyzeStableKeyChanges(
+  reportProgress("Tracking key changes…");
+  await yieldToWorker();
+  const changes = await analyzeStableKeyChanges(
     mono,
     sampleRate,
     duration,
@@ -562,101 +595,119 @@ self.onmessage = async ({
 }: {
   data: { l: Float32Array; r: Float32Array; sr: number };
 }) => {
-  let peak = 0;
-  let total = 0;
+  try {
+    let peak = 0;
+    let total = 0;
 
-  const hop = Math.max(1, Math.round(sr / 100));
+    const hop = Math.max(1, Math.round(sr / 100));
 
-  // Measure raw sample peak and RMS without allocating extra buffers.
-  for (let i = 0; i < l.length; i += hop) {
-    let windowEnergy = 0;
+    reportProgress("Preparing audio…");
+    await yieldToWorker();
 
-    for (let j = i; j < Math.min(i + hop, l.length); j++) {
-      peak = Math.max(peak, Math.abs(l[j]), Math.abs(r[j]));
-      windowEnergy += l[j] ** 2 + r[j] ** 2;
+    // Measure raw sample peak and RMS without allocating extra buffers.
+    for (let i = 0; i < l.length; i += hop) {
+      let windowEnergy = 0;
+
+      for (let j = i; j < Math.min(i + hop, l.length); j++) {
+        peak = Math.max(peak, Math.abs(l[j]), Math.abs(r[j]));
+        windowEnergy += l[j] ** 2 + r[j] ** 2;
+      }
+
+      total += windowEnergy;
     }
 
-    total += windowEnergy;
-  }
+    let analysis: Awaited<ReturnType<typeof analyzeWithSonare>> | undefined;
+    let fallbackKey: ReturnType<typeof detectLegacyKey> | undefined;
+    let fallbackBpm = 0;
+    let fallbackBpmConfidence = 0;
+    let engine = "libsonare WASM 2.1.0";
 
-  let analysis: ReturnType<typeof analyzeWithSonare> | undefined;
-  let fallbackKey: ReturnType<typeof detectLegacyKey> | undefined;
-  let fallbackBpm = 0;
-  let fallbackBpmConfidence = 0;
-  let engine = "libsonare WASM 2.1.0";
+    try {
+      reportProgress("Loading WASM analysis engine…");
+      await initializeSonare();
+      analysis = await analyzeWithSonare(l, r, sr);
+    } catch (error) {
+      console.warn("libsonare analysis failed; using the legacy fallback.", error);
+      reportProgress("Primary analysis failed. Running fallback…");
+      await yieldToWorker();
+      engine = "Legacy DSP fallback";
+      const legacyTempo = detectLegacyBpm(l, r, sr);
+      fallbackBpm = legacyTempo.bpm;
+      fallbackBpmConfidence = legacyTempo.confidence;
+      fallbackKey = detectLegacyKey(l, r, sr);
+    }
 
-  try {
-    await initializeSonare();
-    analysis = analyzeWithSonare(l, r, sr);
+    reportProgress("Measuring loudness…");
+    await yieldToWorker();
+    const bpm =
+      analysis?.bpm && analysis.bpm > 0 ? analysis.bpm : fallbackBpm;
+    const bpmCandidates = analysis?.bpmCandidates ?? [];
+    const keyName = analysis?.key || fallbackKey?.key || "";
+    const camelot = analysis?.camelot || fallbackKey?.camelot || "";
+    const keyAgreement = analysis?.keyAgreement ?? Math.round((fallbackKey?.confidence ?? 0) * 100);
+    const keyCandidates = analysis?.keyCandidates || "—";
+    const keyChanges = analysis?.keyChanges || fallbackKey?.changes || "—";
+    const loudness = measureLoudness(l, r, sr);
+
+    const fmt = (value: number, unit = " LUFS") =>
+      Number.isFinite(value) ? num(value, 1) + unit : "—";
+
+    const displayedBpm = bpm > 0 ? Math.round(bpm) : 0;
+    const half = bpm > 0 ? Math.round(bpm / 2) : 0;
+    const double = bpm > 0 ? Math.round(bpm * 2) : 0;
+    const alternatives = bpmCandidates
+      .slice(0, 4)
+      .map((candidate) => num(candidate.bpm, 1))
+      .join(" · ");
+
+    self.postMessage({
+      type: "result",
+      result: {
+        "Analyzer engine": engine,
+        "Estimated BPM": displayedBpm ? displayedBpm + " BPM" : "—",
+        "Pulse confidence": bpm
+          ? fmt((analysis?.bpmConfidence ?? fallbackBpmConfidence) * 100, "%")
+          : "—",
+        "Half / double": displayedBpm ? half + " / " + double : "—",
+        "BPM candidates": alternatives || "—",
+        "Tempo method agreement": analysis
+          ? fmt(analysis.tempoMethodAgreement, "%")
+          : "Legacy fallback",
+        "Beat regularity": analysis
+          ? fmt(analysis.beatRegularity * 100, "%")
+          : "—",
+        "Tempo stability": analysis
+          ? fmt(analysis.tempoStability * 100, "%")
+          : "—",
+        "Estimated key": keyName || "—",
+        "Camelot key": camelot || "—",
+        "Key model agreement": keyName ? keyAgreement + "%" : "—",
+        "Key candidates": keyCandidates,
+        "Key changes": keyChanges,
+        "Stereo correlation": analysis
+          ? num(analysis.stereoCorrelation, 2)
+          : "—",
+        "Sample peak": fmt(
+          peak > 0 ? 20 * Math.log10(peak) : Number.NEGATIVE_INFINITY,
+          " dBFS",
+        ),
+        RMS: fmt(
+          total > 0
+            ? 10 * Math.log10(total / Math.max(1, l.length) / 2)
+            : Number.NEGATIVE_INFINITY,
+          " dBFS",
+        ),
+        Integrated: fmt(loudness.integrated),
+        "Momentary max": fmt(loudness.momentaryMax),
+        "Short-term max": fmt(loudness.shortTermMax),
+        "Loudness range": fmt(loudness.lra, " LU"),
+        "True peak": fmt(loudness.truePeak, " dBTP"),
+      },
+    });
   } catch (error) {
-    console.warn("libsonare analysis failed; using the legacy fallback.", error);
-    engine = "Legacy DSP fallback";
-    const legacyTempo = detectLegacyBpm(l, r, sr);
-    fallbackBpm = legacyTempo.bpm;
-    fallbackBpmConfidence = legacyTempo.confidence;
-    fallbackKey = detectLegacyKey(l, r, sr);
+    self.postMessage({
+      type: "error",
+      message: error instanceof Error ? error.message : String(error),
+    });
   }
-
-  const bpm =
-    analysis?.bpm && analysis.bpm > 0 ? analysis.bpm : fallbackBpm;
-  const bpmCandidates = analysis?.bpmCandidates ?? [];
-  const keyName = analysis?.key || fallbackKey?.key || "";
-  const camelot = analysis?.camelot || fallbackKey?.camelot || "";
-  const keyAgreement = analysis?.keyAgreement ?? Math.round((fallbackKey?.confidence ?? 0) * 100);
-  const keyCandidates = analysis?.keyCandidates || "—";
-  const keyChanges = analysis?.keyChanges || fallbackKey?.changes || "—";
-  const loudness = measureLoudness(l, r, sr);
-
-  const fmt = (value: number, unit = " LUFS") =>
-    Number.isFinite(value) ? num(value, 1) + unit : "—";
-
-  const displayedBpm = bpm > 0 ? Math.round(bpm) : 0;
-  const half = bpm > 0 ? Math.round(bpm / 2) : 0;
-  const double = bpm > 0 ? Math.round(bpm * 2) : 0;
-  const alternatives = bpmCandidates
-    .slice(0, 4)
-    .map((candidate) => num(candidate.bpm, 1))
-    .join(" · ");
-
-  postMessage({
-    "Analyzer engine": engine,
-    "Estimated BPM": displayedBpm ? displayedBpm + " BPM" : "—",
-    "Pulse confidence": bpm
-      ? fmt((analysis?.bpmConfidence ?? fallbackBpmConfidence) * 100, "%")
-      : "—",
-    "Half / double": displayedBpm ? half + " / " + double : "—",
-    "BPM candidates": alternatives || "—",
-    "Tempo method agreement": analysis
-      ? fmt(analysis.tempoMethodAgreement, "%")
-      : "Legacy fallback",
-    "Beat regularity": analysis
-      ? fmt(analysis.beatRegularity * 100, "%")
-      : "—",
-    "Tempo stability": analysis
-      ? fmt(analysis.tempoStability * 100, "%")
-      : "—",
-    "Estimated key": keyName || "—",
-    "Camelot key": camelot || "—",
-    "Key model agreement": keyName ? keyAgreement + "%" : "—",
-    "Key candidates": keyCandidates,
-    "Key changes": keyChanges,
-    "Stereo correlation": analysis
-      ? num(analysis.stereoCorrelation, 2)
-      : "—",
-    "Sample peak": fmt(
-      peak > 0 ? 20 * Math.log10(peak) : Number.NEGATIVE_INFINITY,
-      " dBFS",
-    ),
-    RMS: fmt(
-      total > 0
-        ? 10 * Math.log10(total / Math.max(1, l.length) / 2)
-        : Number.NEGATIVE_INFINITY,
-      " dBFS",
-    ),
-    Integrated: fmt(loudness.integrated),
-    "Momentary max": fmt(loudness.momentaryMax),
-    "Short-term max": fmt(loudness.shortTermMax),
-    "Loudness range": fmt(loudness.lra, " LU"),
-    "True peak": fmt(loudness.truePeak, " dBTP"),
-  });
 };
