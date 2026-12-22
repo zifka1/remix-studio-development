@@ -154,6 +154,60 @@ function makeDominantHeavyMinorProgression(sampleRate, tonic = 3) {
   return { left, right };
 }
 
+function makeDiverseProgression(tonic, mode, sampleRate, seconds = 18) {
+  const majorScale = [0, 2, 4, 5, 7, 9, 11];
+  const minorScale = [0, 2, 3, 5, 7, 8, 10];
+  const scale = mode === "major" ? majorScale : minorScale;
+  const degrees = mode === "major"
+    ? [0, 5, 3, 4, 0, 4, 0]
+    : [0, 5, 6, 3, 4, 0, 0];
+  const chordSeconds = seconds / degrees.length;
+  const length = Math.floor(sampleRate * seconds);
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const melodyDegrees = [0, 2, 4, 3, 1, 5, 4, 6, 2, 0];
+
+  for (let chord = 0; chord < degrees.length; chord++) {
+    const degree = degrees[chord];
+    const root = (tonic + scale[degree]) % 12;
+    const third = (tonic + scale[(degree + 2) % 7] - root + 12) % 12;
+    const chordIntervals = [0, third, 7];
+    const from = Math.floor(chord * length / degrees.length);
+    const to = Math.floor((chord + 1) * length / degrees.length);
+
+    for (let i = from; i < to; i++) {
+      const t = (i - from) / sampleRate;
+      const fade = Math.min(1, t * 14, Math.max(0, ((to - i) / sampleRate) * 9));
+      const beatPulse = 0.78 + 0.22 * Math.sin(2 * Math.PI * 2.0 * t) ** 2;
+      const notes = [
+        36 + root,
+        48 + root,
+        ...chordIntervals.map((interval) => 60 + root + interval),
+        ...chordIntervals.map((interval) => 72 + root + interval),
+      ];
+      let value = 0;
+
+      for (let n = 0; n < notes.length; n++) {
+        const frequency = 440 * 2 ** ((notes[n] - 69) / 12);
+        const amplitude = n < 2 ? 0.20 : 0.105;
+        value += amplitude * Math.sin(2 * Math.PI * frequency * t + n * 0.61);
+        value += amplitude * 0.22 * Math.sin(4 * Math.PI * frequency * t + n * 0.37);
+      }
+
+      const melodyDegree = melodyDegrees[(Math.floor(t * 3.1) + chord) % melodyDegrees.length];
+      const melodyMidi = 72 + tonic + scale[melodyDegree];
+      const melodyFrequency = 440 * 2 ** ((melodyMidi - 69) / 12);
+      value += 0.11 * Math.sin(2 * Math.PI * melodyFrequency * t);
+
+      const sample = value * fade * beatPulse * 0.34;
+      left[i] = sample;
+      right[i] = sample * (0.82 + 0.18 * Math.sin(2 * Math.PI * 0.13 * t));
+    }
+  }
+
+  return { left, right };
+}
+
 function makeProgression(
   tonic,
   mode,
@@ -262,6 +316,25 @@ try {
         camelot: result.camelot,
         confidence: Number(result.confidence.toFixed(3)),
       });
+    }
+  }
+
+  // A second independent arrangement family checks transposition invariance
+  // across every tonic and both modes, with diatonic chord movement, bass,
+  // melody, harmonics and stereo variation.
+  const diverseResults = [];
+  for (const mode of ["major", "minor"]) {
+    for (let tonic = 0; tonic < 12; tonic++) {
+      const sampleRate = tonic % 2 ? 44100 : 48000;
+      const diverse = makeDiverseProgression(tonic, mode, sampleRate);
+      const result = detectKey(diverse.left, diverse.right, sampleRate);
+      const expected = noteNames[tonic] + " " + mode;
+      assert.equal(
+        result.key,
+        expected,
+        "Diverse arrangement expected " + expected + ", got " + result.key,
+      );
+      diverseResults.push(expected);
     }
   }
 
@@ -375,6 +448,7 @@ try {
   console.log({
     keyCases: results,
     majorMinorCases: results.length,
+    diverseArrangementCases: diverseResults.length,
     detunedEFlatMinor: "PASS",
     silence: "PASS",
     shortAudio: "PASS",
