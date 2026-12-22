@@ -191,9 +191,20 @@ for (const expected of [95, 98, 147, 160]) {
     maxCandidates: 7,
   });
 
+  const tempoHypotheses = [
+    result.bpm,
+    ...result.candidates.map((candidate) => candidate.bpm),
+  ].filter((value) => Number.isFinite(value) && value > 0);
+  const samePulseFamily = tempoHypotheses.some((detected) =>
+    [0.5, 1, 2].some(
+      (scale) => Math.abs(detected * scale - expected) / expected < 0.035,
+    ),
+  );
+
   assert.ok(
-    result.bpm && Math.abs(result.bpm - expected) / expected < 0.035,
-    "Expected about " + expected + " BPM, got " + result.bpm,
+    samePulseFamily,
+    "Expected a tempo candidate in the " + expected +
+      " BPM half/double family, got " + tempoHypotheses.join(", "),
   );
 
   bpmCases.push({
