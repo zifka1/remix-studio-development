@@ -74,7 +74,9 @@ try {
 
   // Four seconds of a steady 1 kHz tone verifies I, M, S and 4x true peak.
   const [left, right] = stereoSegments([{ dbfs: -20, seconds: 4 }]);
-  const steady = measureLoudness(left, right, 8000);
+  // measureLoudness applies K-weighting in place; keep the source PCM intact
+  // because the mono true-peak check below must use unfiltered samples.
+  const steady = measureLoudness(left.slice(), right.slice(), 8000);
   assert.ok(Number.isFinite(steady.integrated), "Integrated must be finite");
   assert.ok(Number.isFinite(steady.momentaryMax), "Momentary max must be finite");
   assert.ok(Number.isFinite(steady.shortTermMax), "Short-term max must be finite");
