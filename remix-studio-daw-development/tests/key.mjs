@@ -11,6 +11,9 @@ const noteNames = [
   "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 
+const camelotMajor = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
+const camelotMinor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
+
 function makeDominantHeavyMinorProgression(sampleRate, tonic = 3) {
   const progression = [
     { root: tonic, intervals: [0, 3, 7], seconds: 4 },
@@ -169,10 +172,20 @@ try {
         result.confidence >= 0.25,
         "Low confidence for " + expected + ": " + result.confidence,
       );
+      const expectedCamelot =
+        (mode === "major" ? camelotMajor : camelotMinor)[tonic] +
+        (mode === "major" ? "B" : "A");
+      assert.equal(
+        result.camelot,
+        expectedCamelot,
+        "Expected Camelot " + expectedCamelot + " for " + expected +
+          ", got " + result.camelot,
+      );
 
       results.push({
         expected,
         detected: result.key,
+        camelot: result.camelot,
         confidence: Number(result.confidence.toFixed(3)),
       });
     }
@@ -192,6 +205,7 @@ try {
     "Expected E♭ minor despite an extended A♯ major dominant, got " +
       dominantHeavyResult.key,
   );
+  assert.equal(dominantHeavyResult.camelot, "2A");
 
   // The same dominant-heavy progression transposed to C-sharp minor must
   // not be mistaken for its G-sharp-major dominant.
@@ -207,6 +221,7 @@ try {
     "Expected C♯ minor despite an extended G♯ major dominant, got " +
       cSharpMinorResult.key,
   );
+  assert.equal(cSharpMinorResult.camelot, "12A");
 
   // The tuning estimator must compensate for a track shifted by +28 cents.
   const detuned = makeProgression(3, "minor", 48000, 10, false, 0.28);
