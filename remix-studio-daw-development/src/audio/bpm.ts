@@ -154,6 +154,14 @@ function featureCorrelation(
   return totalWeight > 0 ? weighted / totalWeight : 0;
 }
 
+function matchesTempoFamily(localBpm: number, candidateBpm: number) {
+  const ratio = localBpm / candidateBpm;
+  const relatives = [0.5, 1, 2];
+  return relatives.some(
+    (target) => Math.abs(ratio - target) / target <= TEMPO_MATCH_TOLERANCE,
+  );
+}
+
 function interpolatePeak(scores: Float64Array, index: number) {
   const left = index > 0 ? scores[index - 1] : scores[index];
   const center = scores[index];
@@ -419,9 +427,10 @@ export function detectBpm(
     for (const segment of windows) {
       if (segment.bestLag <= 0 || segment.bestScore < 0.055) continue;
       const localBpm = (60 * frameRate) / segment.bestLag;
-      const relativeDifference = Math.abs(localBpm - bpm) / bpm;
       availableWindows++;
-      if (relativeDifference <= TEMPO_MATCH_TOLERANCE)
+      // A window may lock onto the tactus, half-time or double-time pulse.
+      // Count these as one metrical family when measuring temporal consensus.
+      if (matchesTempoFamily(localBpm, bpm))
         matchingWindows++;
     }
 
