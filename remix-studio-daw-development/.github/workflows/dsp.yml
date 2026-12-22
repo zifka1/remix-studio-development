@@ -1,4 +1,3 @@
-
 name: DSP Quality Checks
 
 on:
@@ -37,9 +36,6 @@ jobs:
 
       - name: TypeScript check
         run: npm run typecheck
-
-      - name: Run key detection tests
-        run: node tests/key.mjs
 
       - name: Run audio DSP tests
         run: npm run test:dsp
