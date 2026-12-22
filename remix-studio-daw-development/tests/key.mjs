@@ -5,7 +5,7 @@ import path from "node:path";
 import ts from "typescript";
 import { pathToFileURL } from "node:url";
 
-const compiled = path.join(os.tmpdir(), `remix-key-${process.pid}.mjs`);
+const compiled = path.join(os.tmpdir(), "remix-key-" + process.pid + ".mjs");
 const noteNames = [
   "C", "C♯", "D", "E♭", "E", "F",
   "F♯", "G", "A♭", "A", "B♭", "B",
@@ -17,6 +17,7 @@ function makeProgression(
   sampleRate,
   seconds = 10,
   antiPhase = false,
+  detuneSemitones = 0,
 ) {
   const length = Math.floor(sampleRate * seconds);
   const left = new Float32Array(length);
@@ -48,7 +49,7 @@ function makeProgression(
 
       for (let noteIndex = 0; noteIndex < midiNotes.length; noteIndex++) {
         const frequency =
-          440 * 2 ** ((midiNotes[noteIndex] - 69) / 12);
+          440 * 2 ** ((midiNotes[noteIndex] + detuneSemitones - 69) / 12);
         const phase = noteIndex * 0.73 + chord * 0.31;
 
         for (let harmonic = 1; harmonic <= 4; harmonic++) {
@@ -91,16 +92,16 @@ try {
         tonic === 3,
       );
       const result = detectKey(left, right, sampleRate);
-      const expected = `${noteNames[tonic]} ${mode}`;
+      const expected = noteNames[tonic] + " " + mode;
 
       assert.equal(
         result.key,
         expected,
-        `Expected ${expected}, got ${result.key}`,
+        "Expected " + expected + ", got " + result.key,
       );
       assert.ok(
         result.confidence >= 0.25,
-        `Low confidence for ${expected}: ${result.confidence}`,
+        "Low confidence for " + expected + ": " + result.confidence,
       );
 
       results.push({
@@ -111,8 +112,16 @@ try {
     }
   }
 
+  // The tuning estimator must compensate for a track shifted by +28 cents.
+  const detuned = makeProgression(3, "minor", 48000, 10, false, 0.28);
+  const detunedResult = detectKey(detuned.left, detuned.right, 48000);
+  assert.equal(
+    detunedResult.key,
+    "E♭ minor",
+    "Expected E♭ minor after tuning correction, got " + detunedResult.key,
+  );
+
   // A track with a long E-flat-minor body and two shorter key changes.
-  // The dominant-key result should not be hijacked by the outro.
   const mainLoop = makeProgression(3, "minor", 44100, 12);
   const mainBodyLeft = new Float32Array(mainLoop.left.length * 4);
   const mainBodyRight = new Float32Array(mainLoop.right.length * 4);
@@ -138,7 +147,7 @@ try {
   assert.equal(
     mixedResult.key,
     "E♭ minor",
-    `Expected dominant E♭ minor with short outro changes, got ${mixedResult.key}`,
+    "Expected dominant E♭ minor with short outro changes, got " + mixedResult.key,
   );
 
   const sampleRate = 44100;
@@ -165,10 +174,12 @@ try {
   console.log({
     keyCases: results,
     majorMinorCases: results.length,
+    detunedEFlatMinor: "PASS",
     silence: "PASS",
     shortAudio: "PASS",
     singleTone: "PASS",
     whiteNoise: "PASS",
+    dominantKeyWithChanges: "PASS",
   });
 } finally {
   await fs.rm(compiled, { force: true });
