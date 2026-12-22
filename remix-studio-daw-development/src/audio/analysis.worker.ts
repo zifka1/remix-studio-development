@@ -49,6 +49,8 @@ self.onmessage = ({
 
     "Estimated key": keyResult.key || "—",
 
+    "Camelot key": keyResult.camelot || "—",
+
     "Key confidence": keyResult.key
       ? fmt(keyResult.confidence * 100, "%")
       : "—",
