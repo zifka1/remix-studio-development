@@ -797,8 +797,8 @@ export default function Home() {
                 )}
                 <p>
                   Analyze the complete processed edit. Tempo and key are
-                  estimates. Key confidence is an evidence score, not a
-                  statistical probability.
+                  estimates. Key model agreement shows how often independent
+                  profiles select the same key; it is not an accuracy percentage.
                 </p>
                 <button
                   className="primary"
