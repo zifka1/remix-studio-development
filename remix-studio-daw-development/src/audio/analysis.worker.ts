@@ -32,15 +32,19 @@ self.onmessage = ({
   const fmt = (value: number, unit = " LUFS") =>
     Number.isFinite(value) ? num(value, 1) + unit : "—";
 
+  // Round only the displayed tempo. The detector's raw BPM and confidence
+  // remain unchanged, so this is a presentation-only adjustment.
+  const displayedBpm = bpm > 0 ? Math.round(bpm) : 0;
+
   postMessage({
-    "Estimated BPM": bpm ? num(bpm, 1) + " BPM" : "—",
+    "Estimated BPM": displayedBpm ? displayedBpm + " BPM" : "—",
 
     "Pulse confidence": bpm
       ? fmt(pulseConfidence * 100, "%")
       : "—",
 
-    "Half / double": bpm
-      ? `${num(bpm / 2, 1)} / ${num(bpm * 2, 1)}`
+    "Half / double": displayedBpm
+      ? Math.round(displayedBpm / 2) + " / " + displayedBpm * 2
       : "—",
 
     "Estimated key": keyResult.key || "—",
