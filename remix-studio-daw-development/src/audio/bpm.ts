@@ -219,6 +219,22 @@ export function detectBpm(
 
   const hop = Math.max(1, Math.round(sampleRate * HOP_SECONDS));
   const frameRate = sampleRate / hop;
+
+  // Choose a phase-safe mono fold. A simple L+R average can erase a
+  // deliberately anti-phase recording, so use L-R for strongly negative
+  // inter-channel correlation.
+  let leftEnergy = 0;
+  let rightEnergy = 0;
+  let crossEnergy = 0;
+  for (let i = 0; i < length; i++) {
+    leftEnergy += left[i] * left[i];
+    rightEnergy += right[i] * right[i];
+    crossEnergy += left[i] * right[i];
+  }
+  const channelCorrelation = crossEnergy /
+    Math.sqrt(Math.max(1e-16, leftEnergy * rightEnergy));
+  const useDifferenceFold = channelCorrelation < -0.25;
+
   const real = new Float64Array(FRAME_SIZE);
   const imag = new Float64Array(FRAME_SIZE);
   const previous = new Float64Array(FRAME_SIZE / 2);
@@ -243,8 +259,12 @@ export function detectBpm(
     start += hop
   ) {
     for (let i = 0; i < FRAME_SIZE; i++) {
-      // The usual stereo downmix is retained for phase-coherent material.
-      real[i] = ((left[start + i] + right[start + i]) * 0.5) * window[i];
+      const leftSample = left[start + i];
+      const rightSample = right[start + i];
+      const mono = useDifferenceFold
+        ? (leftSample - rightSample) * 0.5
+        : (leftSample + rightSample) * 0.5;
+      real[i] = mono * window[i];
       imag[i] = 0;
     }
 
