@@ -21,6 +21,34 @@ const PROFILES = {
   ],
 };
 
+/**
+ * Secondary diatonic profiles. Combining two profile families reduces
+ * dependence on one corpus' note-frequency statistics.
+ */
+const TEMPERLEY_PROFILES = {
+  major: [
+    5, 2, 3.5, 2, 4.5, 4,
+    2, 4.5, 2, 3.5, 1.5, 4,
+  ],
+  minor: [
+    5, 2, 3.5, 4.5, 2, 4,
+    2, 4.5, 3.5, 2, 1.5, 4,
+  ],
+};
+
+const CAMELOT_MAJOR = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
+const CAMELOT_MINOR = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
+
+function getCamelotKey(key: string) {
+  const [note, mode] = key.split(" ");
+  const tonic = NOTE_NAMES.indexOf(note);
+  if (tonic < 0 || (mode !== "major" && mode !== "minor")) return "";
+  const number = mode === "major"
+    ? CAMELOT_MAJOR[tonic]
+    : CAMELOT_MINOR[tonic];
+  return number + (mode === "major" ? "B" : "A");
+}
+
 type KeyMode = "major" | "minor";
 
 type KeyCandidate = {
@@ -45,6 +73,7 @@ type KeyFrame = {
 
 export type KeyDetection = {
   key: string;
+  camelot: string;
   confidence: number;
   margin: number;
   frames: number;
@@ -404,11 +433,16 @@ function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
 }
 
 /**
- * Measures a minor-key V-to-i resolution. The same dominant major triad
- * can look like a major tonic when chroma is averaged without its context.
- * A real V-to-i movement changes from the dominant chord to the minor tonic.
+ * Measures functional dominant-to-tonic resolutions for either mode.
+ * A major V chord resolving to a minor tonic is a V-i cadence; the same
+ * dominant resolving to a major tonic is V-I. This temporal evidence helps
+ * distinguish a genuine tonic from a long or loud dominant chord.
  */
-function minorCadenceEvidence(frames: KeyFrame[], tonic: number) {
+function cadenceEvidence(
+  frames: KeyFrame[],
+  tonic: number,
+  tonicThirdInterval: number,
+) {
   if (frames.length < 4) return 0;
 
   const dominant = (tonic + 7) % 12;
@@ -417,7 +451,11 @@ function minorCadenceEvidence(frames: KeyFrame[], tonic: number) {
 
   for (let i = 0; i < frames.length; i++) {
     dominantStrength[i] = chordSupport(frames[i], dominant, 4);
-    tonicStrength[i] = chordSupport(frames[i], tonic, 3);
+    tonicStrength[i] = chordSupport(
+      frames[i],
+      tonic,
+      tonicThirdInterval,
+    );
   }
 
   const transitions: number[] = [];
@@ -473,13 +511,22 @@ function scoreKeys(
   const hasBassEvidence = maxBass > 1e-9;
 
   const cadenceByMinorTonic = new Float64Array(12);
+  const cadenceByMajorTonic = new Float64Array(12);
   for (let tonic = 0; tonic < 12; tonic++) {
-    cadenceByMinorTonic[tonic] = minorCadenceEvidence(frames, tonic);
+    cadenceByMinorTonic[tonic] = cadenceEvidence(frames, tonic, 3);
+    cadenceByMajorTonic[tonic] = cadenceEvidence(frames, tonic, 4);
   }
 
   for (let tonic = 0; tonic < 12; tonic++) {
     for (const mode of ["major", "minor"] as const) {
-      const profileScore = correlation(chroma, PROFILES[mode], tonic);
+      const krumhanslScore = correlation(chroma, PROFILES[mode], tonic);
+      const temperleyScore = correlation(
+        chroma,
+        TEMPERLEY_PROFILES[mode],
+        tonic,
+      );
+      const profileScore =
+        0.55 * krumhanslScore + 0.45 * temperleyScore;
       const majorThird = chroma[(tonic + 4) % 12];
       const minorThird = chroma[(tonic + 3) % 12];
       const thirdTotal = majorThird + minorThird + 1e-9;
@@ -507,14 +554,19 @@ function scoreKeys(
       }
       tonicChordEvidence /= Math.max(1, frames.length);
 
-      // If a major candidate is actually the V chord of a minor key, a
-      // following V-to-i resolution is evidence against treating it as tonic.
+      // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
+      // cadence that instead supports its related key or a dominant major chord.
       const relatedMinorTonic = (tonic + 5) % 12;
-      const cadenceEvidence = mode === "minor"
-        ? cadenceByMinorTonic[tonic]
-        : cadenceByMinorTonic[relatedMinorTonic];
+      const relatedMajorTonic = (tonic + 3) % 12;
+      const ownCadence = mode === "major"
+        ? cadenceByMajorTonic[tonic]
+        : cadenceByMinorTonic[tonic];
+      const competingCadence = mode === "major"
+        ? cadenceByMinorTonic[relatedMinorTonic]
+        : cadenceByMajorTonic[relatedMajorTonic];
       const functionalEvidence =
-        (mode === "minor" ? 0.17 : -0.17) * cadenceEvidence +
+        0.12 * ownCadence -
+        0.12 * competingCadence +
         0.035 * tonicChordEvidence;
       // Bass is supporting evidence, not the sole key selector: a dominant
       // bass note must not override the tonal profile and minor/major thirds.
@@ -612,6 +664,7 @@ export function detectKey(
   const length = Math.min(left.length, right.length);
   const empty: KeyDetection = {
     key: "",
+    camelot: "",
     confidence: 0,
     margin: 0,
     frames: 0,
@@ -781,6 +834,7 @@ export function detectKey(
 
   return {
     key: dominantKey,
+    camelot: getCamelotKey(dominantKey),
     confidence,
     margin: totalSupport > 0 ? marginTotal / totalSupport : 0,
     frames: frameTotal,

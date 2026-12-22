@@ -11,6 +11,83 @@ const noteNames = [
   "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 
+const camelotMajor = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
+const camelotMinor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
+
+function makeDominantHeavyMajorProgression(
+  sampleRate,
+  tonic = 9,
+  includeBlueNote = true,
+) {
+  const progression = [
+    { root: tonic, intervals: [0, 4, 7], seconds: 8 },
+    { root: (tonic + 5) % 12, intervals: [0, 4, 7], seconds: 4 },
+    { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 3 },
+    { root: (tonic + 2) % 12, intervals: [0, 3, 7], seconds: 3 },
+    { root: (tonic + 7) % 12, intervals: [0, 4, 7], seconds: 4 },
+    { root: tonic, intervals: [0, 4, 7], seconds: 11 },
+  ];
+  const length = Math.floor(
+    sampleRate * progression.reduce((sum, part) => sum + part.seconds, 0),
+  );
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const melody = (
+    includeBlueNote
+      ? [0, 2, 3, 4, 5, 7, 9, 11]
+      : [0, 2, 4, 5, 7, 9, 11]
+  ).map((note) => (tonic + note) % 12);
+
+  let offset = 0;
+  for (let chordIndex = 0; chordIndex < progression.length; chordIndex++) {
+    const part = progression[chordIndex];
+    const partLength = Math.floor(sampleRate * part.seconds);
+    const midiNotes = [
+      36 + part.root,
+      48 + part.root,
+      ...part.intervals.map((interval) => 60 + part.root + interval),
+      ...part.intervals.map((interval) => 72 + part.root + interval),
+    ];
+
+    for (let i = 0; i < partLength; i++) {
+      const t = i / sampleRate;
+      const fade = Math.min(
+        1,
+        t * 18,
+        Math.max(0, ((partLength - i) / sampleRate) * 12),
+      );
+      let value = 0;
+
+      for (let noteIndex = 0; noteIndex < midiNotes.length; noteIndex++) {
+        const frequency =
+          440 * 2 ** ((midiNotes[noteIndex] - 69) / 12);
+        const amplitude = noteIndex < 2 ? 0.24 : 0.12;
+        for (let harmonic = 1; harmonic <= 4; harmonic++) {
+          value +=
+            (amplitude / harmonic ** 1.25) *
+            Math.sin(
+              2 * Math.PI * frequency * harmonic * t +
+                noteIndex * 0.73 + chordIndex * 0.31,
+            );
+        }
+      }
+
+      const melodyNote =
+        72 + melody[Math.floor(t * 2.5 + chordIndex) % melody.length];
+      const melodyFrequency = 440 * 2 ** ((melodyNote - 69) / 12);
+      value += 0.08 * Math.sin(2 * Math.PI * melodyFrequency * t);
+
+      const sample = value * fade * 0.3;
+      left[offset + i] = sample;
+      right[offset + i] = sample;
+    }
+
+    offset += partLength;
+  }
+
+  return { left, right };
+}
+
 function makeDominantHeavyMinorProgression(sampleRate, tonic = 3) {
   const progression = [
     { root: tonic, intervals: [0, 3, 7], seconds: 4 },
@@ -169,10 +246,20 @@ try {
         result.confidence >= 0.25,
         "Low confidence for " + expected + ": " + result.confidence,
       );
+      const expectedCamelot =
+        (mode === "major" ? camelotMajor : camelotMinor)[tonic] +
+        (mode === "major" ? "B" : "A");
+      assert.equal(
+        result.camelot,
+        expectedCamelot,
+        "Expected Camelot " + expectedCamelot + " for " + expected +
+          ", got " + result.camelot,
+      );
 
       results.push({
         expected,
         detected: result.key,
+        camelot: result.camelot,
         confidence: Number(result.confidence.toFixed(3)),
       });
     }
@@ -192,6 +279,7 @@ try {
     "Expected E♭ minor despite an extended A♯ major dominant, got " +
       dominantHeavyResult.key,
   );
+  assert.equal(dominantHeavyResult.camelot, "2A");
 
   // The same dominant-heavy progression transposed to C-sharp minor must
   // not be mistaken for its G-sharp-major dominant.
@@ -207,6 +295,23 @@ try {
     "Expected C♯ minor despite an extended G♯ major dominant, got " +
       cSharpMinorResult.key,
   );
+  assert.equal(cSharpMinorResult.camelot, "12A");
+
+  // A major-key V-I cadence must outrank its relative F-sharp minor,
+  // even when the lead briefly uses the blues/minor third (C natural).
+  const aMajorBlueNote = makeDominantHeavyMajorProgression(48000, 9, true);
+  const aMajorBlueNoteResult = detectKey(
+    aMajorBlueNote.left,
+    aMajorBlueNote.right,
+    48000,
+  );
+  assert.equal(
+    aMajorBlueNoteResult.key,
+    "A major",
+    "Expected A major with a blues-note melody, got " +
+      aMajorBlueNoteResult.key,
+  );
+  assert.equal(aMajorBlueNoteResult.camelot, "11B");
 
   // The tuning estimator must compensate for a track shifted by +28 cents.
   const detuned = makeProgression(3, "minor", 48000, 10, false, 0.28);
