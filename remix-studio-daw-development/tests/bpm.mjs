@@ -54,6 +54,8 @@ try {
     { bpm: 160, sampleRate: 44100 },
     { bpm: 190, sampleRate: 44100 },
     { bpm: 90, sampleRate: 44100 },
+    { bpm: 95, sampleRate: 44100 },
+    { bpm: 98, sampleRate: 48000 },
   ];
 
   const results = [];
@@ -84,6 +86,21 @@ try {
     });
   }
 
+  // Anti-phase stereo must not cancel the beat signal during downmixing.
+  const antiPhase = makeClickTrack(98, 44100, 12);
+  for (let i = 0; i < antiPhase.right.length; i++)
+    antiPhase.right[i] = -antiPhase.left[i];
+  const antiPhaseResult = detectBpm(
+    antiPhase.left,
+    antiPhase.right,
+    44100,
+  );
+  assert.ok(
+    Math.abs(antiPhaseResult.bpm - 98) <= 2,
+    "Expected 98 BPM from anti-phase stereo, got " +
+      antiPhaseResult.bpm.toFixed(2),
+  );
+
   const silence = new Float32Array(8 * 44100);
   const silentResult = detectBpm(silence, silence, 44100);
 
@@ -92,6 +109,7 @@ try {
 
   console.log({
     bpmTests: results,
+    antiPhaseStereo: Number(antiPhaseResult.bpm.toFixed(2)),
     silence: "PASS",
   });
 } finally {
