@@ -667,7 +667,8 @@ function scoreKeys(
   // Only the whole-track estimate uses phrase boundaries. A local rolling
   // window can begin or end on any chord, so treating its edges as tonic
   // would bias key-change detection.
-  const phraseBoundaryFrameIndices = new Set<number>();
+  const phraseStartFrameIndices = new Set<number>();
+  const phraseEndFrameIndices = new Set<number>();
   if (includePhraseBoundaryEvidence && frames.length >= 6) {
     const firstTime = frames[0].time;
     const lastTime = frames[frames.length - 1].time;
@@ -677,14 +678,11 @@ function scoreKeys(
     );
     const maxFrameRms = Math.max(...frames.map((frame) => frame.rms));
     frames.forEach((frame, index) => {
-      const nearStart = frame.time - firstTime <= edgeDuration;
-      const nearEnd = lastTime - frame.time <= edgeDuration;
-      if (
-        (nearStart || nearEnd) &&
-        frame.rms >= maxFrameRms * 0.05
-      ) {
-        phraseBoundaryFrameIndices.add(index);
-      }
+      if (frame.rms < maxFrameRms * 0.05) return;
+      if (frame.time - firstTime <= edgeDuration)
+        phraseStartFrameIndices.add(index);
+      if (lastTime - frame.time <= edgeDuration)
+        phraseEndFrameIndices.add(index);
     });
   }
 
@@ -762,8 +760,14 @@ function scoreKeys(
       let tonicChordEvidence = 0;
       let tonicChordWins = 0;
       let chordFrames = 0;
-      let phraseBoundaryTonicWins = 0;
-      let phraseBoundaryChordFrames = 0;
+      let phraseStartTonicWins = 0;
+      let phraseStartChordFrames = 0;
+      let phraseEndTonicWins = 0;
+      let phraseEndChordFrames = 0;
+      let phraseStartBassRoot = 0;
+      let phraseStartBassFrames = 0;
+      let phraseEndBassRoot = 0;
+      let phraseEndBassFrames = 0;
       const candidateThird = mode === "major" ? 4 : 3;
 
       for (let frameIndex = 0; frameIndex < frames.length; frameIndex++) {
@@ -775,15 +779,38 @@ function scoreKeys(
         );
         const strongestTriad = strongestTriadByFrame[frameIndex];
 
+        if (phraseStartFrameIndices.has(frameIndex)) {
+          let bassTotal = 0;
+          for (let pitch = 0; pitch < 12; pitch++)
+            bassTotal += frame.bass[pitch];
+          if (bassTotal > 1e-9) {
+            phraseStartBassRoot += frame.bass[tonic] / bassTotal;
+            phraseStartBassFrames++;
+          }
+        }
+        if (phraseEndFrameIndices.has(frameIndex)) {
+          let bassTotal = 0;
+          for (let pitch = 0; pitch < 12; pitch++)
+            bassTotal += frame.bass[pitch];
+          if (bassTotal > 1e-9) {
+            phraseEndBassRoot += frame.bass[tonic] / bassTotal;
+            phraseEndBassFrames++;
+          }
+        }
+
         tonicChordEvidence += candidateSupport;
         if (strongestTriad > 0.08) {
           chordFrames++;
           const wins = candidateSupport >= strongestTriad * 0.88;
           if (wins) tonicChordWins++;
 
-          if (phraseBoundaryFrameIndices.has(frameIndex)) {
-            phraseBoundaryChordFrames++;
-            if (wins) phraseBoundaryTonicWins++;
+          if (phraseStartFrameIndices.has(frameIndex)) {
+            phraseStartChordFrames++;
+            if (wins) phraseStartTonicWins++;
+          }
+          if (phraseEndFrameIndices.has(frameIndex)) {
+            phraseEndChordFrames++;
+            if (wins) phraseEndTonicWins++;
           }
         }
       }
@@ -792,9 +819,29 @@ function scoreKeys(
       const tonicChordWinRate = chordFrames > 0
         ? tonicChordWins / chordFrames
         : 0;
-      const phraseBoundaryTonicWinRate = phraseBoundaryChordFrames > 0
-        ? phraseBoundaryTonicWins / phraseBoundaryChordFrames
+      const phraseStartTonicWinRate = phraseStartChordFrames > 0
+        ? phraseStartTonicWins / phraseStartChordFrames
         : 0;
+      const phraseEndTonicWinRate = phraseEndChordFrames > 0
+        ? phraseEndTonicWins / phraseEndChordFrames
+        : 0;
+      // Require the candidate tonic to be established independently at both
+      // the opening and closing phrase, rather than pooling one strong edge
+      // with an unrelated chord at the other edge.
+      const phraseBoundaryTonicWinRate =
+        phraseStartChordFrames > 0 && phraseEndChordFrames > 0
+          ? Math.sqrt(phraseStartTonicWinRate * phraseEndTonicWinRate)
+          : 0;
+      const phraseStartBassRootRate = phraseStartBassFrames > 0
+        ? phraseStartBassRoot / phraseStartBassFrames
+        : 0;
+      const phraseEndBassRootRate = phraseEndBassFrames > 0
+        ? phraseEndBassRoot / phraseEndBassFrames
+        : 0;
+      const phraseBoundaryBassRoot =
+        phraseStartBassFrames > 0 && phraseEndBassFrames > 0
+          ? Math.sqrt(phraseStartBassRootRate * phraseEndBassRootRate)
+          : 0;
 
       // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
       // cadence that instead supports its related key or a dominant major chord.
@@ -819,7 +866,8 @@ function scoreKeys(
         0.035 * competingCadence +
         0.06 * tonicChordEvidence +
         0.075 * tonicChordWinRate +
-        0.07 * phraseBoundaryTonicWinRate;
+        0.09 * phraseBoundaryTonicWinRate +
+        0.07 * phraseBoundaryBassRoot;
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
