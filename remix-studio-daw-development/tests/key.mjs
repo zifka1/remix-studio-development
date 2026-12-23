@@ -328,7 +328,7 @@ function makeFunctionalProgression(tonic, mode, sampleRate, variant = 0) {
     ? [
         [0, 4, 5, 3, 1, 4, 0], // I-V-vi-IV-ii-V-I
         [0, 3, 1, 4, 0, 5, 4, 0], // I-IV-ii-V-I-vi-V-I
-        [5, 3, 0, 4, 2, 5, 0], // vi-IV-I-V-iii-vi-I
+        [0, 5, 3, 4, 2, 4, 0], // I-vi-IV-V-iii-V-I
         [1, 4, 0, 3, 6, 2, 5, 0], // ii-V-I-IV-vii°-iii-vi-I
       ]
     : [
