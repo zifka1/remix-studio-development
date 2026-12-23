@@ -9,21 +9,10 @@ type AnalysisRequest = {
   semitones?: number;
 };
 
-type TempoEstimate = {
-  bpm: number;
-  confidence: number;
-};
-
 const NOTE_NAMES = [
   "C", "C♯", "D", "E♭", "E", "F",
   "F♯", "G", "A♭", "A", "B♭", "B",
 ];
-
-function sameTempoFamily(a: number, b: number) {
-  return [0.5, 1, 2].some(
-    (scale) => Math.abs(a * scale - b) / Math.max(1, b) <= 0.04,
-  );
-}
 
 /**
  * Collect several tempo hypotheses from distributed sections and favor the
