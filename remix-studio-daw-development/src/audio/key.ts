@@ -598,26 +598,29 @@ function detectFrameChord(frame: KeyFrame): ChordObservation | null {
   const candidates: Array<ChordObservation & { score: number }> = [];
 
   for (let root = 0; root < 12; root++) {
+    const majorSupport = chordSupport(frame, root, 4, 7);
+    const minorSupport = chordSupport(frame, root, 3, 7);
+    const diminishedSupport = chordSupport(frame, root, 3, 6);
     candidates.push({
       root,
       quality: "major",
-      support: chordSupport(frame, root, 4, 7),
+      support: majorSupport,
       confidence: 0,
-      score: chordSupport(frame, root, 4, 7),
+      score: majorSupport,
     });
     candidates.push({
       root,
       quality: "minor",
-      support: chordSupport(frame, root, 3, 7),
+      support: minorSupport,
       confidence: 0,
-      score: chordSupport(frame, root, 3, 7),
+      score: minorSupport,
     });
     candidates.push({
       root,
       quality: "diminished",
-      support: chordSupport(frame, root, 3, 6),
+      support: diminishedSupport,
       confidence: 0,
-      score: chordSupport(frame, root, 3, 6),
+      score: diminishedSupport,
     });
   }
 
@@ -658,21 +661,21 @@ function extractChordEvents(frames: KeyFrame[]): ChordEvent[] {
       previous.root === next.root &&
       previous.quality === next.quality
     ) {
+      const matchesCurrent =
+        !!current &&
+        current.root === previous.root &&
+        current.quality === previous.quality;
+      const count = matchesCurrent ? 3 : 2;
       return {
         ...previous,
-        support: (previous.support + current?.support! + next.support) /
-          (current ? 3 : 2),
-        confidence: (previous.confidence + (current?.confidence || 0) +
-          next.confidence) / (current ? 3 : 2),
-      };
-    }
-    if (!current && previous && next &&
-      previous.root === next.root &&
-      previous.quality === next.quality) {
-      return {
-        ...previous,
-        support: (previous.support + next.support) / 2,
-        confidence: (previous.confidence + next.confidence) / 2,
+        support:
+          (previous.support +
+            (matchesCurrent ? current.support : 0) +
+            next.support) / count,
+        confidence:
+          (previous.confidence +
+            (matchesCurrent ? current.confidence : 0) +
+            next.confidence) / count,
       };
     }
     return current;
