@@ -304,9 +304,6 @@ export default function Home() {
 
       const pitch = timing(p.chain);
       const speed = Number.isFinite(pitch.Speed) ? pitch.Speed : 1;
-      const semitones =
-        (Number.isFinite(pitch.Pitch) ? pitch.Pitch : 0) +
-        (Number.isFinite(pitch.Cents) ? pitch.Cents / 100 : 0);
 
       workerTimer.current = setTimeout(() => {
         if (id !== ticket.current) return;
@@ -317,7 +314,7 @@ export default function Home() {
 
       analyze("Analyzing BPM and key…");
       w.postMessage(
-        { left, right, sampleRate, speed, semitones },
+        { left, right, sampleRate, speed },
         left === right
           ? [left.buffer]
           : [left.buffer, right.buffer],
@@ -874,7 +871,8 @@ export default function Home() {
                 <p>
                   One lightweight analyzer calculates only BPM, half/double
                   tempo, BPM candidates, musical key, Camelot, key confidence
-                  and detected key changes.
+                  and detected key changes. Key and Camelot describe the original
+                  imported audio, independently of the active pitch-shift effect.
                 </p>
                 <button
                   className="primary"

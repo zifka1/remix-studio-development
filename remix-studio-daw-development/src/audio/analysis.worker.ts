@@ -6,31 +6,8 @@ type AnalysisRequest = {
   right: Float32Array;
   sampleRate: number;
   speed?: number;
-  semitones?: number;
 };
 
-const MAJOR_NOTE_NAMES = [
-  "C", "D♭", "D", "E♭", "E", "F",
-  "G♭", "G", "A♭", "A", "B♭", "B",
-];
-const MINOR_NOTE_NAMES = [
-  "C", "C♯", "D", "E♭", "E", "F",
-  "F♯", "G", "G♯", "A", "B♭", "B",
-];
-const NOTE_TO_PITCH_CLASS: Record<string, number> = {
-  C: 0, "B♯": 0, "D♭": 1, "C♯": 1,
-  D: 2, "E♭": 3, "D♯": 3,
-  E: 4, "F♭": 4, "E♯": 5, F: 5,
-  "G♭": 6, "F♯": 6, G: 7,
-  "A♭": 8, "G♯": 8, A: 9,
-  "B♭": 10, "A♯": 10, B: 11, "C♭": 11,
-};
-
-/**
- * Collect several tempo hypotheses from distributed sections and favor the
- * pulse that repeats consistently. Candidate support is combined by exact
- * tempo, not only by half/double family, so conflicting sections remain visible.
- */
 function detectTempo(
   left: Float32Array,
   right: Float32Array,
@@ -162,25 +139,6 @@ function detectTempo(
     candidates: ranked.slice(0, 5).map((candidate) => candidate.bpm),
   };
 }
-function transposeKey(key: string, semitones: number) {
-  if (!key) return "";
-  const [note, mode] = key.split(" ");
-  const root = NOTE_TO_PITCH_CLASS[note];
-  if (root === undefined || (mode !== "major" && mode !== "minor")) return key;
-  const shifted = ((root + Math.round(semitones)) % 12 + 12) % 12;
-  const names = mode === "major" ? MAJOR_NOTE_NAMES : MINOR_NOTE_NAMES;
-  return names[shifted] + " " + mode;
-}
-
-function camelotFor(key: string) {
-  const [note, mode] = key.split(" ");
-  const root = NOTE_TO_PITCH_CLASS[note];
-  if (root === undefined || (mode !== "major" && mode !== "minor")) return "";
-  const major = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
-  const minor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
-  return mode === "major" ? major[root] + "B" : minor[root] + "A";
-}
-
 function fmt(value: number, suffix = "") {
   return Number.isFinite(value)
     ? (Math.round(value * 10) / 10) + suffix
@@ -194,7 +152,6 @@ self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
       right,
       sampleRate,
       speed = 1,
-      semitones = 0,
     } = data;
 
     if (
@@ -217,7 +174,10 @@ self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
 
     const tempo = detectTempo(left, right, sampleRate);
     const keyResult = detectKey(left, right, sampleRate);
-    const key = transposeKey(keyResult.key, semitones);
+    // Key detection describes the original imported audio. Do not apply the
+    // Speed & Pitch effect a second time to the displayed key: the analyzer
+    // measures the unprocessed source buffer above.
+    const key = keyResult.key;
     const adjustedBpm = tempo.bpm > 0 ? tempo.bpm * speed : 0;
     const bpm = adjustedBpm > 0 ? Math.round(adjustedBpm) : 0;
     const half = bpm ? Math.round(bpm / 2) : 0;
@@ -234,7 +194,7 @@ self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
               .join(" · ")
           : "—",
         "Estimated key": key || "—",
-        "Camelot key": camelotFor(key) || "—",
+        "Camelot key": keyResult.camelot || "—",
         "Key confidence": key
           ? fmt(keyResult.confidence * 100, "%")
           : "—",
