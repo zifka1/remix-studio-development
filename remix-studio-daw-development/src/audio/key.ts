@@ -769,11 +769,15 @@ function scoreKeys(
       const competingCadence = mode === "major"
         ? cadenceByMinorTonic[relativeMinorTonic]
         : cadenceByMajorTonic[relativeMajorTonic];
+      // A relative-key V-I pattern is not strong negative evidence:
+      // VII-III is a normal progression in minor, and iii-vi is normal in
+      // major. Give the candidate's own V-I/V-i resolution and repeated
+      // tonic-triad support more weight than a single relative-key cadence.
       const functionalEvidence =
-        0.11 * ownCadence -
-        0.11 * competingCadence +
-        0.045 * tonicChordEvidence +
-        0.055 * tonicChordWinRate;
+        0.14 * ownCadence -
+        0.035 * competingCadence +
+        0.06 * tonicChordEvidence +
+        0.075 * tonicChordWinRate;
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
