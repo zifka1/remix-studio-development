@@ -107,6 +107,13 @@ export type KeyDetection = {
   margin: number;
   frames: number;
   changes: string;
+  /** Optional, test-only candidate diagnostics. Omitted during normal analysis. */
+  diagnostics?: Array<{
+    key: string;
+    score: number;
+    profile: number;
+    modeEvidence: number;
+  }>;
 };
 
 const clamp = (value: number, min: number, max: number) =>
@@ -957,6 +964,7 @@ function analyzeWindow(
     margin,
     profile: best.profile,
     frames: usedFrames,
+    candidates,
   };
 }
 
@@ -970,6 +978,7 @@ export function detectKey(
   left: Float32Array,
   right: Float32Array,
   sampleRate: number,
+  options: { includeDiagnostics?: boolean } = {},
 ): KeyDetection {
   const length = Math.min(left.length, right.length);
   const empty: KeyDetection = {
@@ -1181,5 +1190,17 @@ export function detectKey(
     margin: totalSupport > 0 ? marginTotal / totalSupport : 0,
     frames: frameTotal,
     changes,
+    ...(options.includeDiagnostics && globalResult
+      ? {
+          diagnostics: globalResult.candidates
+            .slice(0, 8)
+            .map(({ key, score, profile, modeEvidence }) => ({
+              key,
+              score,
+              profile,
+              modeEvidence,
+            })),
+        }
+      : {}),
   };
 }
