@@ -186,11 +186,26 @@ export default function Home() {
       report({});
       analyze("");
     });
-    return () => {
-      cancelAnimationFrame(id);
-      worker.current?.terminate();
-    };
+    return () => cancelAnimationFrame(id);
   }, [raw, p.chain]);
+
+  // Warm the worker while the user is working with the imported audio.
+  useEffect(() => {
+    if (!raw) {
+      worker.current?.terminate();
+      worker.current = null;
+      return;
+    }
+    const instance = new Worker(
+      new URL("../audio/analysis.worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    worker.current = instance;
+    return () => {
+      instance.terminate();
+      if (worker.current === instance) worker.current = null;
+    };
+  }, [raw]);
   useEffect(() => {
     if (modal) dialog.current?.showModal();
     else dialog.current?.close();
@@ -228,131 +243,111 @@ export default function Home() {
       else close();
     } else open(name);
   }
-  function measure() {
+  async function measure() {
     if (!raw || analyzing) return;
     const id = ++ticket.current;
-    let initialResultReceived = false;
-    const w =
-      worker.current ??
-      new Worker(new URL("../audio/analysis.worker.ts", import.meta.url), {
-        type: "module",
-      });
-    worker.current = w;
+    const w = worker.current;
+    if (!w) {
+      notify("Analyzer is still starting. Please try again in a moment.");
+      return;
+    }
+
+    analyze("Preparing audio…");
+    report({});
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    if (id !== ticket.current) return;
 
     const clearTimer = () => {
       if (workerTimer.current) clearTimeout(workerTimer.current);
       workerTimer.current = null;
     };
-    const armTimeout = (milliseconds: number) => {
-      clearTimer();
-      workerTimer.current = setTimeout(() => {
-        if (id !== ticket.current) return;
-        w.terminate();
-        worker.current = null;
-        workerTimer.current = null;
-        if (initialResultReceived) {
-          report((current) => ({
-            ...current,
-            "True peak": "Skipped: final measurement timed out",
-          }));
-        } else {
-          notify("Instant analysis timed out. Please try importing the audio again.");
-        }
-        analyze("");
-      }, milliseconds);
-    };
 
     w.onmessage = (ev) => {
       if (id !== ticket.current) return;
       const message = ev.data as {
-        type?: "progress" | "result" | "update" | "error";
+        type?: "result" | "error";
         message?: string;
-        done?: boolean;
         result?: Results;
       };
-
-      if (message.type === "progress") {
-        analyze(message.message || "Analyzing audio…");
-        return;
-      }
-
+      clearTimer();
+      analyze("");
       if (message.type === "error") {
-        clearTimer();
-        w.terminate();
-        worker.current = null;
-        analyze("");
-        if (initialResultReceived) {
-          report((current) => ({
-            ...current,
-            "Loudness analysis": "Unavailable",
-            "True peak": "Unavailable",
-          }));
-          notify("BPM and key are ready, but a level measurement failed.");
-        } else {
-          notify("Analysis failed: " + (message.message || "Unknown worker error"));
-        }
+        notify("Analysis failed: " + (message.message || "Unknown worker error"));
         return;
       }
-
-      if (message.type === "result" && message.result) {
-        initialResultReceived = true;
-        report(message.result);
-        analyze("Finishing loudness measurements…");
-        armTimeout(120_000);
-        return;
-      }
-
-      if (message.type === "update" && message.result) {
-        report((current) => ({ ...current, ...message.result }));
-        if (message.done) {
-          clearTimer();
-          analyze("");
-        }
-      }
+      if (message.type === "result" && message.result) report(message.result);
     };
 
     w.onerror = () => {
+      if (id !== ticket.current) return;
       clearTimer();
-      w.terminate();
-      worker.current = null;
       analyze("");
-      if (initialResultReceived) {
-        report((current) => ({
-          ...current,
-          "Loudness analysis": "Unavailable",
-          "True peak": "Unavailable",
-        }));
-        notify("BPM and key are ready, but the final measurement worker stopped.");
-      } else {
-        notify("Analysis worker failed to start. Reload the page and try again.");
-      }
+      notify("Analyzer worker failed. Reload the page and try again.");
     };
 
     try {
-      const channelCount = raw.numberOfChannels > 1 ? 2 : 1;
-      const l = raw.getChannelData(0).slice();
-      // A large number of uploads are mono. Duplicate their samples for the
-      // stereo DSP APIs, but tell the loudness meter to count one channel only.
-      const r = channelCount === 2
-        ? raw.getChannelData(1).slice()
-        : l.slice();
+      const sourceLeft = raw.getChannelData(0);
+      const sourceRight = raw.numberOfChannels > 1
+        ? raw.getChannelData(1)
+        : sourceLeft;
+      const sourceRate = raw.sampleRate;
+      const targetRate = Math.min(22050, sourceRate);
+      const ratio = sourceRate / targetRate;
+
+      // Detect anti-phase stereo cheaply before folding to mono.
+      let cross = 0;
+      let leftEnergy = 0;
+      let rightEnergy = 0;
+      const correlationStep = Math.max(1, Math.floor(sourceRate / 1000));
+      for (let i = 0; i < sourceLeft.length; i += correlationStep) {
+        const leftSample = sourceLeft[i];
+        const rightSample = sourceRight[i];
+        cross += leftSample * rightSample;
+        leftEnergy += leftSample * leftSample;
+        rightEnergy += rightSample * rightSample;
+      }
+      const correlation = cross /
+        Math.sqrt(Math.max(1e-16, leftEnergy * rightEnergy));
+      const antiPhase = raw.numberOfChannels > 1 && correlation < -0.25;
+
+      const outputLength = Math.max(
+        1,
+        Math.floor((sourceLeft.length - 1) / ratio) + 1,
+      );
+      const mono = new Float32Array(outputLength);
+      for (let i = 0; i < outputLength; i++) {
+        const position = i * ratio;
+        const index = Math.floor(position);
+        const fraction = position - index;
+        const next = Math.min(sourceLeft.length - 1, index + 1);
+        const leftSample = sourceLeft[index] +
+          (sourceLeft[next] - sourceLeft[index]) * fraction;
+        const rightSample = sourceRight[index] +
+          (sourceRight[next] - sourceRight[index]) * fraction;
+        mono[i] = raw.numberOfChannels === 1
+          ? leftSample
+          : antiPhase
+            ? (leftSample - rightSample) * 0.5
+            : (leftSample + rightSample) * 0.5;
+      }
+
       const pitch = timing(p.chain);
       const speed = Number.isFinite(pitch.Speed) ? pitch.Speed : 1;
-      const semitones = (Number.isFinite(pitch.Pitch) ? pitch.Pitch : 0) +
+      const semitones =
+        (Number.isFinite(pitch.Pitch) ? pitch.Pitch : 0) +
         (Number.isFinite(pitch.Cents) ? pitch.Cents / 100 : 0);
 
-      armTimeout(30_000);
-      analyze("Starting instant analysis…");
+      workerTimer.current = setTimeout(() => {
+        if (id !== ticket.current) return;
+        clearTimer();
+        analyze("");
+        notify("BPM/key analysis timed out. Try a shorter audio file.");
+      }, 30_000);
+
+      analyze("Analyzing BPM and key…");
       w.postMessage(
-        {
-          l,
-          r,
-          sr: raw.sampleRate,
-          channelCount,
-          speed,
-          semitones,
-        },
-        [l.buffer, r.buffer],
+        { mono, sampleRate: targetRate, speed, semitones },
+        [mono.buffer],
       );
     } catch (err) {
       clearTimer();
@@ -904,9 +899,9 @@ export default function Home() {
                   </>
                 )}
                 <p>
-                  Fast analysis reads the original audio directly instead of
-                  rendering every effect. Speed and pitch changes are applied
-                  mathematically to BPM and key. Loudness is measured from the source.
+                  One lightweight analyzer calculates only BPM, half/double
+                  tempo, BPM candidates, musical key, Camelot, key confidence
+                  and detected key changes.
                 </p>
                 <button
                   className="primary"

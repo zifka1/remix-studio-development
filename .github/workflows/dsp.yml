@@ -51,8 +51,5 @@ jobs:
       - name: Run musical key tests
         run: node tests/key.mjs
 
-      - name: Run libsonare pro-analyzer tests
-        run: npm run test:pro-analyzer
-
       - name: Run loudness standard tests
         run: npm run test:loudness

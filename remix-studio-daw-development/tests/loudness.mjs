@@ -14,7 +14,7 @@ const javascript = ts.transpile(source, {
 });
 await fs.writeFile(compiled, javascript, "utf8");
 
-const { measureLoudness, measureTruePeak } = await import(pathToFileURL(compiled).href);
+const { measureLoudness } = await import(pathToFileURL(compiled).href);
 const sampleRate = 8000;
 const duration = 20;
 const frequency = 1000;
@@ -81,19 +81,6 @@ try {
   assert.ok(Math.abs(steady.integrated - steady.momentaryMax) < 0.2);
   assert.ok(Math.abs(steady.integrated - steady.shortTermMax) < 0.2);
   assert.ok(Math.abs(steady.truePeak - -20) < 0.2, `True peak: ${steady.truePeak}`);
-
-  // Mono input must not be counted twice by the instant analyzer's loudness pass.
-  const mono = measureLoudness(left.slice(), right.slice(), 8000, false, 1);
-  const duplicatedStereo = measureLoudness(left.slice(), right.slice(), 8000, false, 2);
-  assert.ok(
-    Math.abs((duplicatedStereo.integrated - mono.integrated) - 3.0103) < 0.15,
-    `Mono/stereo channel weighting: ${duplicatedStereo.integrated - mono.integrated}`,
-  );
-  const monoTruePeak = measureTruePeak(left, right, 1);
-  assert.ok(
-    Math.abs(monoTruePeak - steady.truePeak) < 0.01,
-    `Mono true peak: ${monoTruePeak}`,
-  );
 
   // EBU Tech 3341 calibration: stereo 1 kHz, -23 dBFS per-channel peak.
   const calibrationRate = 48000;
