@@ -2,13 +2,17 @@ import { detectBpm } from "./bpm";
 import { detectKey } from "./key";
 
 type AnalysisRequest = {
-  mono: Float32Array;
+  left: Float32Array;
+  right: Float32Array;
   sampleRate: number;
   speed?: number;
   semitones?: number;
 };
 
-type TempoEstimate = { bpm: number; confidence: number };
+type TempoEstimate = {
+  bpm: number;
+  confidence: number;
+};
 
 const NOTE_NAMES = [
   "C", "C♯", "D", "E♭", "E", "F",
@@ -21,40 +25,106 @@ function sameTempoFamily(a: number, b: number) {
   );
 }
 
-function detectTempo(mono: Float32Array, sampleRate: number) {
-  const duration = mono.length / sampleRate;
-  if (duration < 5) return { bpm: 0, confidence: 0, candidates: [] as number[] };
-
-  // One centered excerpt avoids repeatedly running the FFT onset detector
-  // over several windows. Twelve seconds is long enough for beat-period
-  // evidence while keeping the interactive path short.
-  const windowSeconds = Math.min(12, duration);
-  const start = Math.max(
-    0,
-    Math.floor(((duration - windowSeconds) / 2) * sampleRate),
-  );
-  const end = Math.min(
-    mono.length,
-    start + Math.round(windowSeconds * sampleRate),
-  );
-  const segment = mono.subarray(start, end);
-  if (segment.length < sampleRate * 5) {
+/**
+ * Cross-check tempo in distributed sections so an intro, breakdown or
+ * temporary fill cannot dictate the result for the whole song.
+ */
+function detectTempo(
+  left: Float32Array,
+  right: Float32Array,
+  sampleRate: number,
+) {
+  const duration = Math.min(left.length, right.length) / sampleRate;
+  if (duration < 5) {
     return { bpm: 0, confidence: 0, candidates: [] as number[] };
   }
 
-  const estimate = detectBpm(segment, segment, sampleRate);
-  if (!(estimate.bpm > 0) || !Number.isFinite(estimate.bpm)) {
+  const windowSeconds = Math.min(18, duration);
+  const lastStart = Math.max(0, duration - windowSeconds);
+  const starts =
+    duration <= 20
+      ? [0]
+      : duration <= 38
+        ? [0, lastStart]
+        : [0, lastStart / 2, lastStart];
+
+  const estimates: TempoEstimate[] = [];
+  let previousStart = -1;
+
+  for (const rawStart of starts) {
+    const start = Math.round(rawStart * sampleRate);
+    if (previousStart >= 0 && start - previousStart < sampleRate * 5) continue;
+    previousStart = start;
+
+    const end = Math.min(
+      left.length,
+      start + Math.round(windowSeconds * sampleRate),
+    );
+    const a = left.subarray(start, end);
+    const b = right.subarray(start, Math.min(right.length, end));
+    if (a.length < sampleRate * 5 || b.length !== a.length) continue;
+
+    const estimate = detectBpm(a, b, sampleRate);
+    if (estimate.bpm > 0 && Number.isFinite(estimate.bpm)) {
+      estimates.push({
+        bpm: estimate.bpm,
+        confidence: Math.max(0, Math.min(1, estimate.confidence)),
+      });
+    }
+  }
+
+  if (!estimates.length) {
     return { bpm: 0, confidence: 0, candidates: [] as number[] };
   }
+
+  const families = estimates.map((anchor) => {
+    const members = estimates.filter((candidate) =>
+      sameTempoFamily(candidate.bpm, anchor.bpm),
+    );
+    return {
+      members,
+      confidence: members.reduce((sum, item) => sum + item.confidence, 0),
+    };
+  });
+
+  families.sort(
+    (a, b) =>
+      b.members.length - a.members.length ||
+      b.confidence - a.confidence,
+  );
+
+  const winning = families[0];
+  const reference = winning.members.reduce((best, candidate) =>
+    candidate.confidence > best.confidence ||
+    (candidate.confidence === best.confidence && candidate.bpm > best.bpm)
+      ? candidate
+      : best,
+  );
+
+  // Align half/double-time readings to the strongest section before averaging.
+  let weightedBpm = 0;
+  let totalWeight = 0;
+  for (const candidate of winning.members) {
+    const aligned = [candidate.bpm, candidate.bpm * 2, candidate.bpm / 2]
+      .reduce((best, value) =>
+        Math.abs(value - reference.bpm) < Math.abs(best - reference.bpm)
+          ? value
+          : best,
+      candidate.bpm);
+    const weight = Math.max(0.05, candidate.confidence);
+    weightedBpm += aligned * weight;
+    totalWeight += weight;
+  }
+
+  const bpm = totalWeight > 0 ? weightedBpm / totalWeight : reference.bpm;
+  const confidence =
+    winning.members.reduce((sum, item) => sum + item.confidence, 0) /
+    winning.members.length;
 
   return {
-    bpm: estimate.bpm,
-    confidence: Math.max(0, Math.min(1, estimate.confidence)),
-    candidates: [
-      estimate.bpm / 2,
-      estimate.bpm,
-      estimate.bpm * 2,
-    ],
+    bpm,
+    confidence,
+    candidates: [bpm / 2, bpm, bpm * 2],
   };
 }
 
@@ -73,28 +143,45 @@ function camelotFor(key: string) {
   if (root < 0 || (mode !== "major" && mode !== "minor")) return "";
   const major = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
   const minor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
-  return (mode === "major" ? major[root] + "B" : minor[root] + "A");
+  return mode === "major" ? major[root] + "B" : minor[root] + "A";
 }
 
 function fmt(value: number, suffix = "") {
-  return Number.isFinite(value) ? (Math.round(value * 10) / 10) + suffix : "—";
+  return Number.isFinite(value)
+    ? (Math.round(value * 10) / 10) + suffix
+    : "—";
 }
 
 self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
   try {
-    const { mono, sampleRate, speed = 1, semitones = 0 } = data;
-    if (!(sampleRate >= 8000) || !Number.isFinite(sampleRate)) {
+    const {
+      left,
+      right,
+      sampleRate,
+      speed = 1,
+      semitones = 0,
+    } = data;
+
+    if (
+      !Number.isFinite(sampleRate) ||
+      sampleRate < 8000 ||
+      sampleRate > 192000
+    ) {
       throw new Error("Unsupported analysis sample rate.");
     }
-    if (!mono.length || mono.length < sampleRate * 5) {
-      throw new Error("Audio is too short. At least 5 seconds are required.");
+    if (
+      !left.length ||
+      left.length !== right.length ||
+      left.length < sampleRate * 5
+    ) {
+      throw new Error("Audio is empty, too short, or has mismatched channels.");
     }
 
-    // Let the browser paint the button state before the DSP work begins.
+    // Yield once so the browser can paint the analysis state first.
     await new Promise<void>((resolve) => setTimeout(resolve, 0));
 
-    const tempo = detectTempo(mono, sampleRate);
-    const keyResult = detectKey(mono, mono, sampleRate);
+    const tempo = detectTempo(left, right, sampleRate);
+    const keyResult = detectKey(left, right, sampleRate);
     const key = transposeKey(keyResult.key, semitones);
     const adjustedBpm = tempo.bpm > 0 ? tempo.bpm * speed : 0;
     const bpm = adjustedBpm > 0 ? Math.round(adjustedBpm) : 0;
@@ -113,7 +200,9 @@ self.onmessage = async ({ data }: MessageEvent<AnalysisRequest>) => {
           : "—",
         "Estimated key": key || "—",
         "Camelot key": camelotFor(key) || "—",
-        "Key confidence": key ? fmt(keyResult.confidence * 100, "%") : "—",
+        "Key confidence": key
+          ? fmt(keyResult.confidence * 100, "%")
+          : "—",
         "Key changes": keyResult.changes || "No stable changes detected",
       },
     });
