@@ -1122,8 +1122,12 @@ export function detectKey(
   if (globalResult) {
     const quality = 0.25 + 0.75 * globalResult.confidence;
     const fit = clamp((globalResult.profile + 0.1) / 0.8, 0, 1);
+    // A full-track estimate has broader harmonic context than any
+    // individual 12-second window. Give it enough total weight to anchor the
+    // dominant key, while still allowing repeated local windows to reveal
+    // sustained modulations and key changes.
     const weight =
-      duration * 0.75 * quality * (0.5 + 0.5 * fit);
+      duration * 2.0 * quality * (0.5 + 0.5 * fit);
 
     support.set(
       globalResult.key,
