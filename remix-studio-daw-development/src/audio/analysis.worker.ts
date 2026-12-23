@@ -9,10 +9,22 @@ type AnalysisRequest = {
   semitones?: number;
 };
 
-const NOTE_NAMES = [
-  "C", "C♯", "D", "E♭", "E", "F",
-  "F♯", "G", "A♭", "A", "B♭", "B",
+const MAJOR_NOTE_NAMES = [
+  "C", "D♭", "D", "E♭", "E", "F",
+  "G♭", "G", "A♭", "A", "B♭", "B",
 ];
+const MINOR_NOTE_NAMES = [
+  "C", "C♯", "D", "E♭", "E", "F",
+  "F♯", "G", "G♯", "A", "B♭", "B",
+];
+const NOTE_TO_PITCH_CLASS: Record<string, number> = {
+  C: 0, "B♯": 0, "D♭": 1, "C♯": 1,
+  D: 2, "E♭": 3, "D♯": 3,
+  E: 4, "F♭": 4, "E♯": 5, F: 5,
+  "G♭": 6, "F♯": 6, G: 7,
+  "A♭": 8, "G♯": 8, A: 9,
+  "B♭": 10, "A♯": 10, B: 11, "C♭": 11,
+};
 
 /**
  * Collect several tempo hypotheses from distributed sections and favor the
@@ -153,16 +165,17 @@ function detectTempo(
 function transposeKey(key: string, semitones: number) {
   if (!key) return "";
   const [note, mode] = key.split(" ");
-  const root = NOTE_NAMES.indexOf(note);
-  if (root < 0 || (mode !== "major" && mode !== "minor")) return key;
+  const root = NOTE_TO_PITCH_CLASS[note];
+  if (root === undefined || (mode !== "major" && mode !== "minor")) return key;
   const shifted = ((root + Math.round(semitones)) % 12 + 12) % 12;
-  return NOTE_NAMES[shifted] + " " + mode;
+  const names = mode === "major" ? MAJOR_NOTE_NAMES : MINOR_NOTE_NAMES;
+  return names[shifted] + " " + mode;
 }
 
 function camelotFor(key: string) {
   const [note, mode] = key.split(" ");
-  const root = NOTE_NAMES.indexOf(note);
-  if (root < 0 || (mode !== "major" && mode !== "minor")) return "";
+  const root = NOTE_TO_PITCH_CLASS[note];
+  if (root === undefined || (mode !== "major" && mode !== "minor")) return "";
   const major = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
   const minor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
   return mode === "major" ? major[root] + "B" : minor[root] + "A";
