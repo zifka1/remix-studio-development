@@ -50,6 +50,8 @@ jobs:
 
       - name: Run musical key tests
         run: node tests/key.mjs
+      - name: Run analyzer source-key regression
+        run: node tests/analyzer-key.mjs
 
       - name: Run loudness standard tests
         run: npm run test:loudness
