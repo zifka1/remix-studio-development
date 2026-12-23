@@ -167,16 +167,24 @@ function beatGridEvidence(
   start: number,
   end: number,
 ) {
-  const period = Math.max(1, Math.round(lag));
+  // Keep the fractional frame period. Rounding a 37.5-frame beat to 38
+  // accumulates drift and eventually moves the grid away from real attacks.
+  const period = Math.max(1, lag);
+  const phaseCount = Math.ceil(period);
   const tolerance = Math.max(1, Math.min(3, Math.round(period * 0.04)));
   const weights = [0.12, 0.48, 0.30, 0.10];
   const frameCount = Math.max(1, end - start);
   let best = 0;
 
-  for (let phase = 0; phase < period; phase++) {
+  for (let phase = 0; phase < phaseCount; phase++) {
     let sum = 0;
 
-    for (let beat = start + phase; beat < end; beat += period) {
+    for (
+      let beatIndex = 0, beatPosition = start + phase;
+      beatPosition < end;
+      beatIndex++, beatPosition = start + phase + beatIndex * period
+    ) {
+      const beat = Math.round(beatPosition);
       let pulse = 0;
 
       for (let offset = -tolerance; offset <= tolerance; offset++) {
