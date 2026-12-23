@@ -100,6 +100,25 @@ type KeyFrame = {
   rms: number;
 };
 
+type ChordQuality = "major" | "minor" | "diminished";
+
+type ChordObservation = {
+  root: number;
+  quality: ChordQuality;
+  support: number;
+  confidence: number;
+};
+
+type ChordEvent = {
+  root: number;
+  quality: ChordQuality;
+  start: number;
+  end: number;
+  duration: number;
+  strength: number;
+  confidence: number;
+};
+
 export type KeyDetection = {
   key: string;
   camelot: string;
@@ -547,9 +566,14 @@ function scaleCompatibility(
   return (inside - 0.9 * outside) / (inside + outside + 1e-9);
 }
 
-function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
+function chordSupport(
+  frame: KeyFrame,
+  root: number,
+  thirdInterval: number,
+  fifthInterval = 7,
+) {
   const third = (root + thirdInterval) % 12;
-  const fifth = (root + 7) % 12;
+  const fifth = (root + fifthInterval) % 12;
   const maxChroma = Math.max(...frame.chroma);
   if (maxChroma <= 1e-12) return 0;
 
@@ -570,71 +594,362 @@ function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
   return clamp(0.9 * chromaSupport + 0.1 * bassSupport, 0, 1);
 }
 
+function detectFrameChord(frame: KeyFrame): ChordObservation | null {
+  const candidates: Array<ChordObservation & { score: number }> = [];
+
+  for (let root = 0; root < 12; root++) {
+    const majorSupport = chordSupport(frame, root, 4, 7);
+    const minorSupport = chordSupport(frame, root, 3, 7);
+    const diminishedSupport = chordSupport(frame, root, 3, 6);
+    candidates.push({
+      root,
+      quality: "major",
+      support: majorSupport,
+      confidence: 0,
+      score: majorSupport,
+    });
+    candidates.push({
+      root,
+      quality: "minor",
+      support: minorSupport,
+      confidence: 0,
+      score: minorSupport,
+    });
+    candidates.push({
+      root,
+      quality: "diminished",
+      support: diminishedSupport,
+      confidence: 0,
+      score: diminishedSupport,
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  const runnerUp = candidates[1];
+  if (!best || best.score < 0.28) return null;
+
+  // Confidence depends on separation from competing chord roots and
+  // qualities, not simply on absolute spectral energy.
+  const margin = best.score - (runnerUp?.score || 0);
+  const confidence = clamp(0.18 + margin / 0.24, 0.18, 1);
+  if (margin < 0.012 && best.score < 0.46) return null;
+
+  return {
+    root: best.root,
+    quality: best.quality,
+    support: best.score,
+    confidence,
+  };
+}
+
 /**
- * Measures functional dominant-to-tonic resolutions for either mode.
- * A major V chord resolving to a minor tonic is a V-i cadence; the same
- * dominant resolving to a major tonic is V-I. This temporal evidence helps
- * distinguish a genuine tonic from a long or loud dominant chord.
+ * Converts overlapping spectral frames into a compact chord timeline.
+ * A short majority pass removes isolated frame-to-frame chord flips before
+ * equal chord labels are collapsed into duration-weighted events.
+ */
+function extractChordEvents(frames: KeyFrame[]): ChordEvent[] {
+  if (frames.length < 3) return [];
+
+  const observations = frames.map(detectFrameChord);
+  const smoothed = observations.map((current, index) => {
+    const previous = observations[index - 1] || null;
+    const next = observations[index + 1] || null;
+    if (
+      previous &&
+      next &&
+      previous.root === next.root &&
+      previous.quality === next.quality
+    ) {
+      const matchesCurrent =
+        !!current &&
+        current.root === previous.root &&
+        current.quality === previous.quality;
+      const count = matchesCurrent ? 3 : 2;
+      return {
+        ...previous,
+        support:
+          (previous.support +
+            (matchesCurrent ? current.support : 0) +
+            next.support) / count,
+        confidence:
+          (previous.confidence +
+            (matchesCurrent ? current.confidence : 0) +
+            next.confidence) / count,
+      };
+    }
+    return current;
+  });
+
+  const frameStep = frames.length > 1
+    ? frames.slice(1).reduce(
+        (sum, frame, index) => sum + frame.time - frames[index].time,
+        0,
+      ) / (frames.length - 1)
+    : 0.25;
+
+  const events: ChordEvent[] = [];
+  let startIndex = -1;
+  let currentId = "";
+
+  const flush = (endIndex: number) => {
+    if (startIndex < 0) return;
+    const observation = smoothed[startIndex];
+    if (!observation) {
+      startIndex = -1;
+      currentId = "";
+      return;
+    }
+
+    let support = 0;
+    let confidence = 0;
+    let count = 0;
+    for (let i = startIndex; i <= endIndex; i++) {
+      const item = smoothed[i];
+      if (!item) continue;
+      support += item.support;
+      confidence += item.confidence;
+      count++;
+    }
+
+    const start = frames[startIndex].time;
+    const end = frames[endIndex].time + frameStep;
+    const duration = Math.max(frameStep, end - start);
+    if (
+      count > 0 &&
+      duration >= Math.max(0.22, frameStep * 0.72)
+    ) {
+      events.push({
+        root: observation.root,
+        quality: observation.quality,
+        start,
+        end,
+        duration,
+        strength: support / count,
+        confidence: confidence / count,
+      });
+    }
+
+    startIndex = -1;
+    currentId = "";
+  };
+
+  for (let i = 0; i < smoothed.length; i++) {
+    const item = smoothed[i];
+    const id = item ? item.root + ":" + item.quality : "";
+    if (!id) {
+      flush(i - 1);
+      continue;
+    }
+    if (startIndex < 0) {
+      startIndex = i;
+      currentId = id;
+    } else if (id !== currentId) {
+      flush(i - 1);
+      startIndex = i;
+      currentId = id;
+    }
+  }
+  flush(smoothed.length - 1);
+
+  return events;
+}
+
+function scaleDegrees(tonic: number, mode: "major" | "minor") {
+  const intervals = mode === "major"
+    ? SCALE_INTERVALS.major
+    : SCALE_INTERVALS.naturalMinor;
+  return intervals.map((interval) => (tonic + interval) % 12);
+}
+
+function eventDegree(
+  event: ChordEvent,
+  tonic: number,
+  mode: "major" | "minor",
+) {
+  const degrees = scaleDegrees(tonic, mode);
+  return degrees.indexOf(event.root);
+}
+
+function chordQualityFit(
+  degree: number,
+  quality: ChordQuality,
+  mode: "major" | "minor",
+) {
+  if (degree < 0) return -0.52;
+
+  const majorQualities: readonly ChordQuality[] = [
+    "major", "minor", "minor", "major", "major", "minor", "diminished",
+  ];
+  const minorQualities: readonly ChordQuality[] = [
+    "minor", "diminished", "major", "minor", "major", "major", "major",
+  ];
+  const expected = mode === "major"
+    ? majorQualities[degree]
+    : minorQualities[degree];
+
+  if (quality === expected) return 1;
+
+  // Natural-minor v and the raised-leading-tone vii°/VII are both common.
+  if (
+    mode === "minor" &&
+    ((degree === 4 && quality === "minor") ||
+      (degree === 6 && quality === "diminished"))
+  ) {
+    return 0.58;
+  }
+
+  // Borrowed iv and bVII are common in major-key pop, rock and electronic music.
+  if (
+    mode === "major" &&
+    ((degree === 3 && quality === "minor") ||
+      (degree === 6 && quality === "major"))
+  ) {
+    return 0.22;
+  }
+
+  return quality === "diminished" ? -0.55 : -0.34;
+}
+
+function functionalTransitionFit(
+  from: number,
+  to: number,
+  mode: "major" | "minor",
+) {
+  const major: Record<string, number> = {
+    "0-3": 0.34, "0-4": 0.48, "0-5": 0.28,
+    "1-4": 0.82, "2-5": 0.30, "3-0": 0.30,
+    "3-4": 0.52, "4-0": 1.00, "4-5": -0.38,
+    "5-1": 0.36, "5-3": 0.22, "6-0": 0.20,
+  };
+  const minor: Record<string, number> = {
+    "0-3": 0.38, "0-4": 0.27, "0-5": 0.32,
+    "1-4": 0.76, "2-5": 0.28, "3-0": 0.22,
+    "3-4": 0.74, "4-0": 1.00, "4-5": -0.34,
+    "5-6": 0.34, "6-2": 0.26, "6-0": 0.20,
+  };
+
+  const table = mode === "major" ? major : minor;
+  return table[from + "-" + to] ?? 0;
+}
+
+/**
+ * Scores the actual sequence of detected chords in a candidate key.
+ * This is the main relative-key discriminator: E major and A major share
+ * many pitch classes, but their diatonic chord qualities and functions differ.
+ */
+function harmonicSequenceEvidence(
+  events: ChordEvent[],
+  tonic: number,
+  mode: "major" | "minor",
+) {
+  if (events.length < 3) return 0;
+
+  let chordTotal = 0;
+  let chordWeight = 0;
+  let tonicWeight = 0;
+
+  const degrees = events.map((event) =>
+    eventDegree(event, tonic, mode),
+  );
+
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    const weight =
+      Math.min(3, Math.max(0.35, event.duration)) *
+      (0.35 + 0.65 * event.strength) *
+      (0.35 + 0.65 * event.confidence);
+    const fit = chordQualityFit(degrees[i], event.quality, mode);
+
+    chordTotal += fit * weight;
+    chordWeight += weight;
+    if (degrees[i] === 0) tonicWeight += weight;
+  }
+
+  if (chordWeight <= 1e-9) return 0;
+  const chordFit = chordTotal / chordWeight;
+
+  let transitionTotal = 0;
+  let transitionWeight = 0;
+  for (let i = 0; i < events.length - 1; i++) {
+    const current = events[i];
+    const next = events[i + 1];
+    if (next.start - current.end > 3.2) continue;
+
+    const pairWeight =
+      Math.min(
+        Math.min(3, current.duration),
+        Math.min(3, next.duration),
+      ) *
+      Math.sqrt(
+        Math.max(0.05, current.strength * next.strength),
+      ) *
+      Math.sqrt(current.confidence * next.confidence);
+    const fit =
+      degrees[i] < 0 || degrees[i + 1] < 0
+        ? -0.22
+        : functionalTransitionFit(degrees[i], degrees[i + 1], mode);
+
+    transitionTotal += fit * pairWeight;
+    transitionWeight += pairWeight;
+  }
+
+  const transitionFit = transitionWeight > 1e-9
+    ? transitionTotal / transitionWeight
+    : 0;
+  const tonicEvidence = clamp(tonicWeight / (chordWeight * 0.38), 0, 1);
+
+  return clamp(
+    0.56 * chordFit +
+      0.32 * transitionFit +
+      0.12 * tonicEvidence,
+    -1,
+    1,
+  );
+}
+
+/**
+ * Measures sustained dominant-to-tonic resolutions in the detected chord
+ * timeline instead of matching isolated, overlapping FFT frames.
  */
 function cadenceEvidence(
-  frames: KeyFrame[],
+  events: ChordEvent[],
   tonic: number,
   tonicThirdInterval: number,
 ) {
-  if (frames.length < 4) return 0;
+  if (events.length < 3) return 0;
 
   const dominant = (tonic + 7) % 12;
-  const dominantStrength = new Float64Array(frames.length);
-  const tonicStrength = new Float64Array(frames.length);
-
-  for (let i = 0; i < frames.length; i++) {
-    dominantStrength[i] = chordSupport(frames[i], dominant, 4);
-    tonicStrength[i] = chordSupport(
-      frames[i],
-      tonic,
-      tonicThirdInterval,
-    );
-  }
-
+  const tonicQuality = tonicThirdInterval === 4 ? "major" : "minor";
   const transitions: number[] = [];
 
-  for (let from = 0; from < frames.length - 1; from++) {
-    const sourceContrast =
-      dominantStrength[from] - tonicStrength[from];
-    if (sourceContrast < 0.04) continue;
+  for (let from = 0; from < events.length - 1; from++) {
+    const source = events[from];
+    if (source.root !== dominant || source.quality !== "major") continue;
 
-    let bestFrom = 0;
-    for (let to = from + 1; to < frames.length; to++) {
-      const elapsed = frames[to].time - frames[from].time;
-      if (elapsed > 3) break;
-      if (elapsed < 0.12) continue;
+    for (let to = from + 1; to < events.length; to++) {
+      const target = events[to];
+      const gap = target.start - source.end;
+      if (gap > 3.2) break;
+      if (gap < -0.08) continue;
+      if (target.root !== tonic || target.quality !== tonicQuality) continue;
 
-      const targetContrast =
-        tonicStrength[to] - dominantStrength[to];
-      if (targetContrast < 0.04) continue;
-
-      const sourceQuality = clamp(sourceContrast / 0.28, 0, 1);
-      const targetQuality = clamp(targetContrast / 0.28, 0, 1);
-      const bassFrom = clamp(frames[from].bass[dominant] * 12, 0, 1);
-      const bassTo = clamp(frames[to].bass[tonic] * 12, 0, 1);
-      const bassQuality =
-        0.65 + 0.35 * Math.sqrt(bassFrom * bassTo);
+      const sourceQuality =
+        source.strength * source.confidence;
+      const targetQuality =
+        target.strength * target.confidence;
+      const bridgePenalty = 1 / (1 + 0.35 * (to - from - 1));
       const transition =
-        Math.sqrt(sourceQuality * targetQuality) * bassQuality;
-
-      bestFrom = Math.max(bestFrom, transition);
+        Math.sqrt(sourceQuality * targetQuality) * bridgePenalty;
+      if (transition > 0) transitions.push(transition);
+      break;
     }
-
-    if (bestFrom > 0) transitions.push(bestFrom);
   }
 
   if (!transitions.length) return 0;
-
   transitions.sort((a, b) => b - a);
   const top = transitions.slice(0, 3);
-  const averageTop =
-    top.reduce((sum, value) => sum + value, 0) / top.length;
-
+  const averageTop = top.reduce((sum, value) => sum + value, 0) / top.length;
   return clamp(0.75 * top[0] + 0.25 * averageTop, 0, 1);
 }
 
@@ -642,6 +957,7 @@ function scoreKeys(
   chroma: Float64Array,
   bass: Float64Array,
   frames: KeyFrame[],
+  chordEvents: ChordEvent[],
   includePhraseBoundaryEvidence = false,
 ) {
   const candidates: KeyCandidate[] = [];
@@ -689,8 +1005,8 @@ function scoreKeys(
   const cadenceByMinorTonic = new Float64Array(12);
   const cadenceByMajorTonic = new Float64Array(12);
   for (let tonic = 0; tonic < 12; tonic++) {
-    cadenceByMinorTonic[tonic] = cadenceEvidence(frames, tonic, 3);
-    cadenceByMajorTonic[tonic] = cadenceEvidence(frames, tonic, 4);
+    cadenceByMinorTonic[tonic] = cadenceEvidence(chordEvents, tonic, 3);
+    cadenceByMajorTonic[tonic] = cadenceEvidence(chordEvents, tonic, 4);
   }
 
   for (let tonic = 0; tonic < 12; tonic++) {
@@ -851,6 +1167,11 @@ function scoreKeys(
       // its subdominant minor and biased the functional-cadence penalty.
       const relativeMinorTonic = (tonic + 9) % 12;
       const relativeMajorTonic = (tonic + 3) % 12;
+      const harmonicEvidence = harmonicSequenceEvidence(
+        chordEvents,
+        tonic,
+        mode,
+      );
       const ownCadence = mode === "major"
         ? cadenceByMajorTonic[tonic]
         : cadenceByMinorTonic[tonic];
@@ -867,7 +1188,8 @@ function scoreKeys(
         0.06 * tonicChordEvidence +
         0.075 * tonicChordWinRate +
         0.09 * phraseBoundaryTonicWinRate +
-        0.07 * phraseBoundaryBassRoot;
+        0.07 * phraseBoundaryBassRoot +
+        0.15 * harmonicEvidence;
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
@@ -897,6 +1219,7 @@ function scoreKeys(
 
 function analyzeWindow(
   frames: KeyFrame[],
+  chordEvents: ChordEvent[] = [],
   includePhraseBoundaryEvidence = false,
 ) {
   const maxRms = Math.max(...frames.map((frame) => frame.rms));
@@ -932,6 +1255,7 @@ function analyzeWindow(
     chroma,
     bass,
     frames,
+    chordEvents,
     includePhraseBoundaryEvidence,
   );
   const best = candidates[0];
@@ -1064,6 +1388,10 @@ export function detectKey(
   // whole-track and local key profiles.
   suppressPersistentBassPedal(frames);
 
+  // Build the chord timeline once. The global score and rolling windows reuse
+  // these events, avoiding repeated frame-level chord extraction.
+  const chordEvents = extractChordEvents(frames);
+
   const windowSeconds = Math.min(KEY_WINDOW_SECONDS, duration);
   const stepSeconds = Math.min(KEY_WINDOW_STEP_SECONDS, windowSeconds / 2);
   const finalStart = Math.max(0, duration - windowSeconds);
@@ -1089,7 +1417,11 @@ export function detectKey(
     );
     if (selected.length < 3) continue;
 
-    const result = analyzeWindow(selected);
+    const selectedChordEvents = chordEvents.filter((event) => {
+      const center = (event.start + event.end) * 0.5;
+      return center >= start && center < end;
+    });
+    const result = analyzeWindow(selected, selectedChordEvents);
     if (!result) continue;
 
     windows.push({
@@ -1109,7 +1441,7 @@ export function detectKey(
   // The whole-track estimate anchors the primary key. Overlapping short
   // windows still report local changes, but a barely winning local window
   // cannot overturn stronger evidence accumulated across the complete song.
-  const globalResult = analyzeWindow(frames, true);
+  const globalResult = analyzeWindow(frames, chordEvents, true);
   if (globalResult) {
     const quality = 0.25 + 0.75 * globalResult.confidence;
     const fit = clamp((globalResult.profile + 0.1) / 0.8, 0, 1);
