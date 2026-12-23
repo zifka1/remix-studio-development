@@ -1,13 +1,8 @@
 const FRAME_SIZE = 2048;
 const HOP_SECONDS = 0.01;
 
-const MIN_BPM = 60;
-const MAX_BPM = 200;
-
-// Tempo candidates within this ratio are plausible metrical alternatives.
-// Keep the existing preference for a faster beat only when its evidence is
-// close to the strongest candidate; never double tempo unconditionally.
-const FASTER_TEMPO_THRESHOLD = 0.82;
+const MIN_BPM = 45;
+const MAX_BPM = 220;
 
 const FEATURE_WEIGHTS = [0.34, 0.24, 0.27, 0.15] as const;
 const WINDOW_SECONDS = 24;
@@ -19,6 +14,8 @@ type TempoCandidate = {
   confidence: number;
   lag: number;
   consensus: number;
+  gridScore: number;
+  rank: number;
 };
 
 type TempoWindow = {
@@ -154,6 +151,54 @@ function featureCorrelation(
   return totalWeight > 0 ? weighted / totalWeight : 0;
 }
 
+
+/**
+ * Score how much onset energy falls on a candidate beat grid.
+ *
+ * Plain autocorrelation often returns a strong subdivision (hi-hats) or a
+ * half-time pulse (backbeat). A phase-optimized beat grid rewards candidates
+ * that explain repeated low/mid-register attacks across the whole excerpt.
+ * Bass is weighted more heavily than high-frequency transients so hats alone
+ * cannot force the estimate to double time.
+ */
+function beatGridEvidence(
+  features: Float64Array[],
+  lag: number,
+  start: number,
+  end: number,
+) {
+  const period = Math.max(1, Math.round(lag));
+  const tolerance = Math.max(1, Math.min(3, Math.round(period * 0.04)));
+  const weights = [0.12, 0.48, 0.30, 0.10];
+  const frameCount = Math.max(1, end - start);
+  let best = 0;
+
+  for (let phase = 0; phase < period; phase++) {
+    let sum = 0;
+
+    for (let beat = start + phase; beat < end; beat += period) {
+      let pulse = 0;
+
+      for (let offset = -tolerance; offset <= tolerance; offset++) {
+        const frame = beat + offset;
+        if (frame < start || frame >= end) continue;
+
+        let value = 0;
+        for (let feature = 0; feature < features.length; feature++) {
+          value += features[feature][frame] * weights[feature];
+        }
+        pulse = Math.max(pulse, value);
+      }
+
+      sum += pulse;
+    }
+
+    if (sum > best) best = sum;
+  }
+
+  return best / frameCount;
+}
+
 function matchesTempoFamily(localBpm: number, candidateBpm: number) {
   const ratio = localBpm / candidateBpm;
   const relatives = [0.5, 1, 2];
@@ -222,7 +267,7 @@ export function detectBpm(
     sampleRate <= 0 ||
     length < sampleRate * 5
   ) {
-    return { bpm: 0, confidence: 0 };
+    return { bpm: 0, confidence: 0, candidates: [] as { bpm: number; confidence: number; score: number }[] };
   }
 
   const hop = Math.max(1, Math.round(sampleRate * HOP_SECONDS));
@@ -309,7 +354,7 @@ export function detectBpm(
   }
 
   if (fluxAll.length < frameRate * 3) {
-    return { bpm: 0, confidence: 0 };
+    return { bpm: 0, confidence: 0, candidates: [] as { bpm: number; confidence: number; score: number }[] };
   }
 
   const features = [
@@ -445,45 +490,63 @@ export function detectBpm(
       confidence,
       lag: refinedLag,
       consensus,
+      gridScore: beatGridEvidence(features, refinedLag, 0, frameCount),
+      rank: 0,
     });
   }
 
   if (!candidates.length) {
-    return { bpm: 0, confidence: 0 };
+    return { bpm: 0, confidence: 0, candidates: [] as { bpm: number; confidence: number; score: number }[] };
   }
 
-  // 4. Select the strongest supported pulse, then resolve a plausible
-  // half-time/double-time ambiguity only when the faster peak is close.
-  const strongest = candidates.reduce((best, candidate) =>
-    candidate.confidence > best.confidence ? candidate : best,
+  // 4. Rank peaks using both periodicity and beat-grid alignment.
+  // Autocorrelation alone can mistake a subdivision for the main beat.
+  const maxCorrelation = Math.max(
+    1e-12,
+    ...candidates.map((candidate) => candidate.confidence),
+  );
+  const maxGridScore = Math.max(
+    1e-12,
+    ...candidates.map((candidate) => candidate.gridScore),
   );
 
-  const plausibleFaster = candidates.filter(
-    (candidate) =>
-      candidate.bpm > strongest.bpm &&
-      candidate.confidence >=
-        strongest.confidence * FASTER_TEMPO_THRESHOLD,
-  );
+  for (const candidate of candidates) {
+    const periodicity = candidate.confidence / maxCorrelation;
+    const grid = candidate.gridScore / maxGridScore;
+    candidate.rank = 0.42 * periodicity + 0.58 * grid;
+  }
 
-  const selected = plausibleFaster.length > 0
-    ? plausibleFaster.reduce((fastest, candidate) =>
-        candidate.bpm > fastest.bpm ? candidate : fastest,
-      )
-    : strongest;
+  candidates.sort((a, b) => b.rank - a.rank);
 
-  // 5. Confidence reflects periodicity strength and agreement across time,
-  // not merely the height of a single autocorrelation peak.
+  // Merge adjacent FFT-lag peaks that describe the same tempo.
+  const uniqueCandidates: TempoCandidate[] = [];
+  for (const candidate of candidates) {
+    const duplicate = uniqueCandidates.some(
+      (existing) =>
+        Math.abs(existing.bpm - candidate.bpm) /
+          Math.max(existing.bpm, candidate.bpm) < 0.025,
+    );
+    if (!duplicate) uniqueCandidates.push(candidate);
+    if (uniqueCandidates.length >= 8) break;
+  }
+
+  const selected = uniqueCandidates[0];
   const strength = Math.max(
     0,
     Math.min(1, (selected.confidence - 0.035) / 0.42),
   );
   const confidence = Math.max(
     0,
-    Math.min(1, 0.68 * strength + 0.32 * selected.consensus),
+    Math.min(1, 0.62 * strength + 0.23 * selected.consensus + 0.15 * selected.rank),
   );
 
   return {
     bpm: selected.bpm,
     confidence,
+    candidates: uniqueCandidates.map((candidate) => ({
+      bpm: candidate.bpm,
+      confidence: candidate.confidence,
+      score: candidate.rank,
+    })),
   };
 }
