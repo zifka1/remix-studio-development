@@ -26,8 +26,9 @@ function sameTempoFamily(a: number, b: number) {
 }
 
 /**
- * Cross-check tempo in distributed sections so an intro, breakdown or
- * temporary fill cannot dictate the result for the whole song.
+ * Collect several tempo hypotheses from distributed sections and favor the
+ * pulse that repeats consistently. Candidate support is combined by exact
+ * tempo, not only by half/double family, so conflicting sections remain visible.
  */
 function detectTempo(
   left: Float32Array,
@@ -48,7 +49,13 @@ function detectTempo(
         ? [0, lastStart]
         : [0, lastStart / 2, lastStart];
 
-  const estimates: TempoEstimate[] = [];
+  type SectionCandidate = {
+    bpm: number;
+    confidence: number;
+    score: number;
+    section: number;
+  };
+  const sections: SectionCandidate[][] = [];
   let previousStart = -1;
 
   for (const rawStart of starts) {
@@ -65,69 +72,95 @@ function detectTempo(
     if (a.length < sampleRate * 5 || b.length !== a.length) continue;
 
     const estimate = detectBpm(a, b, sampleRate);
-    if (estimate.bpm > 0 && Number.isFinite(estimate.bpm)) {
-      estimates.push({
-        bpm: estimate.bpm,
-        confidence: Math.max(0, Math.min(1, estimate.confidence)),
-      });
+    const candidates = estimate.candidates?.length
+      ? estimate.candidates
+      : estimate.bpm > 0
+        ? [{ bpm: estimate.bpm, confidence: estimate.confidence, score: estimate.confidence }]
+        : [];
+
+    if (candidates.length) {
+      sections.push(
+        candidates
+          .filter((candidate) => candidate.bpm >= 45 && candidate.bpm <= 220)
+          .map((candidate) => ({
+            bpm: candidate.bpm,
+            confidence: Math.max(0, Math.min(1, candidate.confidence)),
+            score: Math.max(0, Math.min(1, candidate.score)),
+            section: sections.length,
+          })),
+      );
     }
   }
 
-  if (!estimates.length) {
+  if (!sections.length) {
     return { bpm: 0, confidence: 0, candidates: [] as number[] };
   }
 
-  const families = estimates.map((anchor) => {
-    const members = estimates.filter((candidate) =>
-      sameTempoFamily(candidate.bpm, anchor.bpm),
-    );
-    return {
-      members,
-      confidence: members.reduce((sum, item) => sum + item.confidence, 0),
-    };
-  });
+  const clusters: { items: SectionCandidate[] }[] = [];
 
-  families.sort(
-    (a, b) =>
-      b.members.length - a.members.length ||
-      b.confidence - a.confidence,
-  );
+  for (const section of sections) {
+    for (const candidate of section) {
+      let bestCluster: { items: SectionCandidate[] } | undefined;
+      let bestDistance = Infinity;
 
-  const winning = families[0];
-  const reference = winning.members.reduce((best, candidate) =>
-    candidate.confidence > best.confidence ||
-    (candidate.confidence === best.confidence && candidate.bpm > best.bpm)
-      ? candidate
-      : best,
-  );
+      for (const cluster of clusters) {
+        if (cluster.items.some((item) => item.section === candidate.section)) {
+          continue;
+        }
 
-  // Align half/double-time readings to the strongest section before averaging.
-  let weightedBpm = 0;
-  let totalWeight = 0;
-  for (const candidate of winning.members) {
-    const aligned = [candidate.bpm, candidate.bpm * 2, candidate.bpm / 2]
-      .reduce((best, value) =>
-        Math.abs(value - reference.bpm) < Math.abs(best - reference.bpm)
-          ? value
-          : best,
-      candidate.bpm);
-    const weight = Math.max(0.05, candidate.confidence);
-    weightedBpm += aligned * weight;
-    totalWeight += weight;
+        const reference = cluster.items.reduce(
+          (sum, item) => sum + item.bpm * Math.max(0.05, item.score),
+          0,
+        ) / cluster.items.reduce(
+          (sum, item) => sum + Math.max(0.05, item.score),
+          0,
+        );
+        const distance = Math.abs(candidate.bpm - reference) / reference;
+        if (distance <= 0.035 && distance < bestDistance) {
+          bestDistance = distance;
+          bestCluster = cluster;
+        }
+      }
+
+      if (bestCluster) bestCluster.items.push(candidate);
+      else clusters.push({ items: [candidate] });
+    }
   }
 
-  const bpm = totalWeight > 0 ? weightedBpm / totalWeight : reference.bpm;
-  const confidence =
-    winning.members.reduce((sum, item) => sum + item.confidence, 0) /
-    winning.members.length;
+  const ranked = clusters.map((cluster) => {
+    const support = cluster.items.length / sections.length;
+    const weightedScore = cluster.items.reduce(
+      (sum, item) => sum + item.score,
+      0,
+    ) / sections.length;
+    const totalWeight = cluster.items.reduce(
+      (sum, item) => sum + Math.max(0.05, item.score),
+      0,
+    );
+    const bpm = cluster.items.reduce(
+      (sum, item) => sum + item.bpm * Math.max(0.05, item.score),
+      0,
+    ) / totalWeight;
+    const confidence = cluster.items.reduce(
+      (sum, item) => sum + item.confidence,
+      0,
+    ) / cluster.items.length;
 
+    return {
+      bpm,
+      confidence,
+      score: 0.65 * weightedScore + 0.35 * support,
+      support,
+    };
+  }).sort((a, b) => b.score - a.score);
+
+  const winner = ranked[0];
   return {
-    bpm,
-    confidence,
-    candidates: [bpm / 2, bpm, bpm * 2],
+    bpm: winner.bpm,
+    confidence: Math.max(0, Math.min(1, winner.score)),
+    candidates: ranked.slice(0, 5).map((candidate) => candidate.bpm),
   };
 }
-
 function transposeKey(key: string, semitones: number) {
   if (!key) return "";
   const [note, mode] = key.split(" ");
