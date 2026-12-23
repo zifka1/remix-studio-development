@@ -290,46 +290,17 @@ export default function Home() {
       const sourceRight = raw.numberOfChannels > 1
         ? raw.getChannelData(1)
         : sourceLeft;
-      const sourceRate = raw.sampleRate;
-      const targetRate = Math.min(22050, sourceRate);
-      const ratio = sourceRate / targetRate;
 
-      // Detect anti-phase stereo cheaply before folding to mono.
-      let cross = 0;
-      let leftEnergy = 0;
-      let rightEnergy = 0;
-      const correlationStep = Math.max(1, Math.floor(sourceRate / 1000));
-      for (let i = 0; i < sourceLeft.length; i += correlationStep) {
-        const leftSample = sourceLeft[i];
-        const rightSample = sourceRight[i];
-        cross += leftSample * rightSample;
-        leftEnergy += leftSample * leftSample;
-        rightEnergy += rightSample * rightSample;
-      }
-      const correlation = cross /
-        Math.sqrt(Math.max(1e-16, leftEnergy * rightEnergy));
-      const antiPhase = raw.numberOfChannels > 1 && correlation < -0.25;
-
-      const outputLength = Math.max(
-        1,
-        Math.floor((sourceLeft.length - 1) / ratio) + 1,
-      );
-      const mono = new Float32Array(outputLength);
-      for (let i = 0; i < outputLength; i++) {
-        const position = i * ratio;
-        const index = Math.floor(position);
-        const fraction = position - index;
-        const next = Math.min(sourceLeft.length - 1, index + 1);
-        const leftSample = sourceLeft[index] +
-          (sourceLeft[next] - sourceLeft[index]) * fraction;
-        const rightSample = sourceRight[index] +
-          (sourceRight[next] - sourceRight[index]) * fraction;
-        mono[i] = raw.numberOfChannels === 1
-          ? leftSample
-          : antiPhase
-            ? (leftSample - rightSample) * 0.5
-            : (leftSample + rightSample) * 0.5;
-      }
+      // Keep the original sample rate and both stereo channels. BPM analysis
+      // handles anti-phase audio itself, while key analysis needs independent
+      // channel spectra when the mix is wide or has channel-specific material.
+      // slice() makes transferable copies without running a JS resampling loop
+      // or detaching the AudioBuffer used by playback.
+      const left = sourceLeft.slice();
+      const right = sourceRight === sourceLeft
+        ? left
+        : sourceRight.slice();
+      const sampleRate = raw.sampleRate;
 
       const pitch = timing(p.chain);
       const speed = Number.isFinite(pitch.Speed) ? pitch.Speed : 1;
@@ -346,8 +317,10 @@ export default function Home() {
 
       analyze("Analyzing BPM and key…");
       w.postMessage(
-        { mono, sampleRate: targetRate, speed, semitones },
-        [mono.buffer],
+        { left, right, sampleRate, speed, semitones },
+        left === right
+          ? [left.buffer]
+          : [left.buffer, right.buffer],
       );
     } catch (err) {
       clearTimer();
