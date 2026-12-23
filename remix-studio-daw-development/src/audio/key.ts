@@ -642,11 +642,51 @@ function scoreKeys(
   chroma: Float64Array,
   bass: Float64Array,
   frames: KeyFrame[],
+  includePhraseBoundaryEvidence = false,
 ) {
   const candidates: KeyCandidate[] = [];
   const maxBass = Math.max(...bass);
   const maxChroma = Math.max(...chroma);
   const hasBassEvidence = maxBass > 1e-9;
+
+  // The strongest local triad is independent of the candidate key. Compute
+  // it once per frame instead of repeating the same 24 chord checks for all
+  // 24 key candidates.
+  const strongestTriadByFrame = frames.map((frame) => {
+    let strongestTriad = 0;
+    for (let root = 0; root < 12; root++) {
+      strongestTriad = Math.max(
+        strongestTriad,
+        chordSupport(frame, root, 3),
+        chordSupport(frame, root, 4),
+      );
+    }
+    return strongestTriad;
+  });
+
+  // Only the whole-track estimate uses phrase boundaries. A local rolling
+  // window can begin or end on any chord, so treating its edges as tonic
+  // would bias key-change detection.
+  const phraseBoundaryFrameIndices = new Set<number>();
+  if (includePhraseBoundaryEvidence && frames.length >= 6) {
+    const firstTime = frames[0].time;
+    const lastTime = frames[frames.length - 1].time;
+    const edgeDuration = Math.min(
+      2.5,
+      Math.max(0.8, (lastTime - firstTime) * 0.15),
+    );
+    const maxFrameRms = Math.max(...frames.map((frame) => frame.rms));
+    frames.forEach((frame, index) => {
+      const nearStart = frame.time - firstTime <= edgeDuration;
+      const nearEnd = lastTime - frame.time <= edgeDuration;
+      if (
+        (nearStart || nearEnd) &&
+        frame.rms >= maxFrameRms * 0.05
+      ) {
+        phraseBoundaryFrameIndices.add(index);
+      }
+    });
+  }
 
   const cadenceByMinorTonic = new Float64Array(12);
   const cadenceByMajorTonic = new Float64Array(12);
@@ -722,37 +762,38 @@ function scoreKeys(
       let tonicChordEvidence = 0;
       let tonicChordWins = 0;
       let chordFrames = 0;
+      let phraseBoundaryTonicWins = 0;
+      let phraseBoundaryChordFrames = 0;
       const candidateThird = mode === "major" ? 4 : 3;
 
-      for (const frame of frames) {
+      for (let frameIndex = 0; frameIndex < frames.length; frameIndex++) {
+        const frame = frames[frameIndex];
         const candidateSupport = chordSupport(
           frame,
           tonic,
           candidateThird,
         );
-        let strongestTriad = 0;
-
-        // Compare the candidate tonic against every major and minor triad.
-        // This is mode-neutral evidence: no specific note/key is privileged.
-        for (let root = 0; root < 12; root++) {
-          strongestTriad = Math.max(
-            strongestTriad,
-            chordSupport(frame, root, 3),
-            chordSupport(frame, root, 4),
-          );
-        }
+        const strongestTriad = strongestTriadByFrame[frameIndex];
 
         tonicChordEvidence += candidateSupport;
         if (strongestTriad > 0.08) {
           chordFrames++;
-          if (candidateSupport >= strongestTriad * 0.88)
-            tonicChordWins++;
+          const wins = candidateSupport >= strongestTriad * 0.88;
+          if (wins) tonicChordWins++;
+
+          if (phraseBoundaryFrameIndices.has(frameIndex)) {
+            phraseBoundaryChordFrames++;
+            if (wins) phraseBoundaryTonicWins++;
+          }
         }
       }
 
       tonicChordEvidence /= Math.max(1, frames.length);
       const tonicChordWinRate = chordFrames > 0
         ? tonicChordWins / chordFrames
+        : 0;
+      const phraseBoundaryTonicWinRate = phraseBoundaryChordFrames > 0
+        ? phraseBoundaryTonicWins / phraseBoundaryChordFrames
         : 0;
 
       // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
@@ -777,7 +818,8 @@ function scoreKeys(
         0.14 * ownCadence -
         0.035 * competingCadence +
         0.06 * tonicChordEvidence +
-        0.075 * tonicChordWinRate;
+        0.075 * tonicChordWinRate +
+        0.07 * phraseBoundaryTonicWinRate;
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
@@ -805,7 +847,10 @@ function scoreKeys(
   return candidates;
 }
 
-function analyzeWindow(frames: KeyFrame[]) {
+function analyzeWindow(
+  frames: KeyFrame[],
+  includePhraseBoundaryEvidence = false,
+) {
   const maxRms = Math.max(...frames.map((frame) => frame.rms));
   if (maxRms <= 1e-8) return null;
 
@@ -835,7 +880,12 @@ function analyzeWindow(frames: KeyFrame[]) {
   ).length;
   if (contrast < 0.012 || activePitchClasses < 4) return null;
 
-  const candidates = scoreKeys(chroma, bass, frames);
+  const candidates = scoreKeys(
+    chroma,
+    bass,
+    frames,
+    includePhraseBoundaryEvidence,
+  );
   const best = candidates[0];
   const runnerUp = candidates[1];
   const margin = Math.max(0, best.score - runnerUp.score);
@@ -1011,7 +1061,7 @@ export function detectKey(
   // The whole-track estimate anchors the primary key. Overlapping short
   // windows still report local changes, but a barely winning local window
   // cannot overturn stronger evidence accumulated across the complete song.
-  const globalResult = analyzeWindow(frames);
+  const globalResult = analyzeWindow(frames, true);
   if (globalResult) {
     const quality = 0.25 + 0.75 * globalResult.confidence;
     const fit = clamp((globalResult.profile + 0.1) / 0.8, 0, 1);
