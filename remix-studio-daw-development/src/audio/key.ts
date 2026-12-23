@@ -642,11 +642,49 @@ function scoreKeys(
   chroma: Float64Array,
   bass: Float64Array,
   frames: KeyFrame[],
+  includePhraseBoundaryEvidence = false,
 ) {
   const candidates: KeyCandidate[] = [];
   const maxBass = Math.max(...bass);
   const maxChroma = Math.max(...chroma);
   const hasBassEvidence = maxBass > 1e-9;
+
+  // The strongest local triad is independent of the candidate key. Compute
+  // it once per frame instead of repeating the same 24 chord checks for all
+  // 24 key candidates.
+  const strongestTriadByFrame = frames.map((frame) => {
+    let strongestTriad = 0;
+    for (let root = 0; root < 12; root++) {
+      strongestTriad = Math.max(
+        strongestTriad,
+        chordSupport(frame, root, 3),
+        chordSupport(frame, root, 4),
+      );
+    }
+    return strongestTriad;
+  });
+
+  // Only the whole-track estimate uses phrase boundaries. A local rolling
+  // window can begin or end on any chord, so treating its edges as tonic
+  // would bias key-change detection.
+  const phraseStartFrameIndices = new Set<number>();
+  const phraseEndFrameIndices = new Set<number>();
+  if (includePhraseBoundaryEvidence && frames.length >= 6) {
+    const firstTime = frames[0].time;
+    const lastTime = frames[frames.length - 1].time;
+    const edgeDuration = Math.min(
+      2.5,
+      Math.max(0.8, (lastTime - firstTime) * 0.15),
+    );
+    const maxFrameRms = Math.max(...frames.map((frame) => frame.rms));
+    frames.forEach((frame, index) => {
+      if (frame.rms < maxFrameRms * 0.05) return;
+      if (frame.time - firstTime <= edgeDuration)
+        phraseStartFrameIndices.add(index);
+      if (lastTime - frame.time <= edgeDuration)
+        phraseEndFrameIndices.add(index);
+    });
+  }
 
   const cadenceByMinorTonic = new Float64Array(12);
   const cadenceByMajorTonic = new Float64Array(12);
@@ -722,31 +760,58 @@ function scoreKeys(
       let tonicChordEvidence = 0;
       let tonicChordWins = 0;
       let chordFrames = 0;
+      let phraseStartTonicWins = 0;
+      let phraseStartChordFrames = 0;
+      let phraseEndTonicWins = 0;
+      let phraseEndChordFrames = 0;
+      let phraseStartBassRoot = 0;
+      let phraseStartBassFrames = 0;
+      let phraseEndBassRoot = 0;
+      let phraseEndBassFrames = 0;
       const candidateThird = mode === "major" ? 4 : 3;
 
-      for (const frame of frames) {
+      for (let frameIndex = 0; frameIndex < frames.length; frameIndex++) {
+        const frame = frames[frameIndex];
         const candidateSupport = chordSupport(
           frame,
           tonic,
           candidateThird,
         );
-        let strongestTriad = 0;
+        const strongestTriad = strongestTriadByFrame[frameIndex];
 
-        // Compare the candidate tonic against every major and minor triad.
-        // This is mode-neutral evidence: no specific note/key is privileged.
-        for (let root = 0; root < 12; root++) {
-          strongestTriad = Math.max(
-            strongestTriad,
-            chordSupport(frame, root, 3),
-            chordSupport(frame, root, 4),
-          );
+        if (phraseStartFrameIndices.has(frameIndex)) {
+          let bassTotal = 0;
+          for (let pitch = 0; pitch < 12; pitch++)
+            bassTotal += frame.bass[pitch];
+          if (bassTotal > 1e-9) {
+            phraseStartBassRoot += frame.bass[tonic] / bassTotal;
+            phraseStartBassFrames++;
+          }
+        }
+        if (phraseEndFrameIndices.has(frameIndex)) {
+          let bassTotal = 0;
+          for (let pitch = 0; pitch < 12; pitch++)
+            bassTotal += frame.bass[pitch];
+          if (bassTotal > 1e-9) {
+            phraseEndBassRoot += frame.bass[tonic] / bassTotal;
+            phraseEndBassFrames++;
+          }
         }
 
         tonicChordEvidence += candidateSupport;
         if (strongestTriad > 0.08) {
           chordFrames++;
-          if (candidateSupport >= strongestTriad * 0.88)
-            tonicChordWins++;
+          const wins = candidateSupport >= strongestTriad * 0.88;
+          if (wins) tonicChordWins++;
+
+          if (phraseStartFrameIndices.has(frameIndex)) {
+            phraseStartChordFrames++;
+            if (wins) phraseStartTonicWins++;
+          }
+          if (phraseEndFrameIndices.has(frameIndex)) {
+            phraseEndChordFrames++;
+            if (wins) phraseEndTonicWins++;
+          }
         }
       }
 
@@ -754,22 +819,55 @@ function scoreKeys(
       const tonicChordWinRate = chordFrames > 0
         ? tonicChordWins / chordFrames
         : 0;
+      const phraseStartTonicWinRate = phraseStartChordFrames > 0
+        ? phraseStartTonicWins / phraseStartChordFrames
+        : 0;
+      const phraseEndTonicWinRate = phraseEndChordFrames > 0
+        ? phraseEndTonicWins / phraseEndChordFrames
+        : 0;
+      // Require the candidate tonic to be established independently at both
+      // the opening and closing phrase, rather than pooling one strong edge
+      // with an unrelated chord at the other edge.
+      const phraseBoundaryTonicWinRate =
+        phraseStartChordFrames > 0 && phraseEndChordFrames > 0
+          ? Math.sqrt(phraseStartTonicWinRate * phraseEndTonicWinRate)
+          : 0;
+      const phraseStartBassRootRate = phraseStartBassFrames > 0
+        ? phraseStartBassRoot / phraseStartBassFrames
+        : 0;
+      const phraseEndBassRootRate = phraseEndBassFrames > 0
+        ? phraseEndBassRoot / phraseEndBassFrames
+        : 0;
+      const phraseBoundaryBassRoot =
+        phraseStartBassFrames > 0 && phraseEndBassFrames > 0
+          ? Math.sqrt(phraseStartBassRootRate * phraseEndBassRootRate)
+          : 0;
 
       // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
       // cadence that instead supports its related key or a dominant major chord.
-      const relatedMinorTonic = (tonic + 5) % 12;
-      const relatedMajorTonic = (tonic + 3) % 12;
+      // A major key's relative minor is a minor third below (+9 pitch
+      // classes), while a minor key's relative major is a minor third above
+      // (+3). Using +5 here incorrectly compared each major candidate with
+      // its subdominant minor and biased the functional-cadence penalty.
+      const relativeMinorTonic = (tonic + 9) % 12;
+      const relativeMajorTonic = (tonic + 3) % 12;
       const ownCadence = mode === "major"
         ? cadenceByMajorTonic[tonic]
         : cadenceByMinorTonic[tonic];
       const competingCadence = mode === "major"
-        ? cadenceByMinorTonic[relatedMinorTonic]
-        : cadenceByMajorTonic[relatedMajorTonic];
+        ? cadenceByMinorTonic[relativeMinorTonic]
+        : cadenceByMajorTonic[relativeMajorTonic];
+      // A relative-key V-I pattern is not strong negative evidence:
+      // VII-III is a normal progression in minor, and iii-vi is normal in
+      // major. Give the candidate's own V-I/V-i resolution and repeated
+      // tonic-triad support more weight than a single relative-key cadence.
       const functionalEvidence =
-        0.11 * ownCadence -
-        0.11 * competingCadence +
-        0.045 * tonicChordEvidence +
-        0.055 * tonicChordWinRate;
+        0.14 * ownCadence -
+        0.035 * competingCadence +
+        0.06 * tonicChordEvidence +
+        0.075 * tonicChordWinRate +
+        0.09 * phraseBoundaryTonicWinRate +
+        0.07 * phraseBoundaryBassRoot;
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
@@ -797,7 +895,10 @@ function scoreKeys(
   return candidates;
 }
 
-function analyzeWindow(frames: KeyFrame[]) {
+function analyzeWindow(
+  frames: KeyFrame[],
+  includePhraseBoundaryEvidence = false,
+) {
   const maxRms = Math.max(...frames.map((frame) => frame.rms));
   if (maxRms <= 1e-8) return null;
 
@@ -827,7 +928,12 @@ function analyzeWindow(frames: KeyFrame[]) {
   ).length;
   if (contrast < 0.012 || activePitchClasses < 4) return null;
 
-  const candidates = scoreKeys(chroma, bass, frames);
+  const candidates = scoreKeys(
+    chroma,
+    bass,
+    frames,
+    includePhraseBoundaryEvidence,
+  );
   const best = candidates[0];
   const runnerUp = candidates[1];
   const margin = Math.max(0, best.score - runnerUp.score);
@@ -1003,12 +1109,16 @@ export function detectKey(
   // The whole-track estimate anchors the primary key. Overlapping short
   // windows still report local changes, but a barely winning local window
   // cannot overturn stronger evidence accumulated across the complete song.
-  const globalResult = analyzeWindow(frames);
+  const globalResult = analyzeWindow(frames, true);
   if (globalResult) {
     const quality = 0.25 + 0.75 * globalResult.confidence;
     const fit = clamp((globalResult.profile + 0.1) / 0.8, 0, 1);
+    // A full-track estimate has broader harmonic context than any
+    // individual 12-second window. Give it enough total weight to anchor the
+    // dominant key, while still allowing repeated local windows to reveal
+    // sustained modulations and key changes.
     const weight =
-      duration * 0.75 * quality * (0.5 + 0.5 * fit);
+      duration * 2.0 * quality * (0.5 + 0.5 * fit);
 
     support.set(
       globalResult.key,

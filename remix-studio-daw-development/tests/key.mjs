@@ -315,6 +315,108 @@ function addNoiseAndDrums(track, sampleRate, amount = 0.045) {
   return { left, right };
 }
 
+/**
+ * Musically grounded fixture: full diatonic triads, inversions/voicings,
+ * independent bass roots, a moving scale-tone melody and multiple authentic
+ * cadences. Unlike the legacy fixture, this does not make every chord major.
+ */
+function makeFunctionalProgression(tonic, mode, sampleRate, variant = 0) {
+  const scale = mode === "major"
+    ? [0, 2, 4, 5, 7, 9, 11]
+    : [0, 2, 3, 5, 7, 8, 10];
+  const patterns = mode === "major"
+    ? [
+        [0, 4, 5, 3, 1, 4, 0], // I-V-vi-IV-ii-V-I
+        [0, 3, 1, 4, 0, 5, 4, 0], // I-IV-ii-V-I-vi-V-I
+        [0, 5, 3, 4, 2, 4, 0], // I-vi-IV-V-iii-V-I
+        [1, 4, 0, 3, 6, 2, 5, 0], // ii-V-I-IV-vii°-iii-vi-I
+      ]
+    : [
+        [0, 5, 6, 4, 0, 3, 4], // i-VI-VII-V-i-iv-V
+        [0, 3, 6, 2, 4, 0], // i-iv-VII-III-V-i
+        [5, 3, 0, 6, 4, 0], // VI-iv-i-VII-V-i
+        [0, 4, 2, 5, 6, 4, 0], // i-V-iii-VI-VII-V-i
+      ];
+  const degrees = patterns[variant % patterns.length];
+  const chordDurations = [2.15, 2.55, 2.35, 2.8, 2.25, 2.6, 2.4, 2.7];
+  const totalSeconds = degrees.reduce(
+    (sum, _, index) => sum + chordDurations[index % chordDurations.length],
+    0,
+  );
+  const length = Math.floor(sampleRate * totalSeconds);
+  const left = new Float32Array(length);
+  const right = new Float32Array(length);
+  const melodyDegrees = [0, 2, 4, 1, 3, 5, 2, 6, 4, 3, 1, 0];
+  let offset = 0;
+
+  for (let chordIndex = 0; chordIndex < degrees.length; chordIndex++) {
+    const degree = degrees[chordIndex];
+    const rootOffset = scale[degree];
+    const thirdOffset = scale[(degree + 2) % 7];
+    const fifthOffset = scale[(degree + 4) % 7];
+    let third = (thirdOffset - rootOffset + 12) % 12;
+    const fifth = (fifthOffset - rootOffset + 12) % 12;
+
+    // In minor, use the harmonic-minor dominant (V), not the natural-minor v.
+    if (mode === "minor" && degree === 4) third = 4;
+
+    const root = (tonic + rootOffset) % 12;
+    const notes = [
+      36 + root,
+      48 + root,
+      60 + root,
+      60 + root + third,
+      60 + root + fifth,
+      72 + root,
+      72 + root + third,
+      72 + root + fifth,
+    ];
+    const chordLength = Math.floor(
+      sampleRate * chordDurations[chordIndex % chordDurations.length],
+    );
+    const melodyMidiBase = 72 + tonic;
+    const chordStart = offset;
+
+    for (let i = 0; i < chordLength; i++) {
+      const t = i / sampleRate;
+      const fade = Math.min(
+        1,
+        t * 16,
+        Math.max(0, ((chordLength - i) / sampleRate) * 10),
+      );
+      let value = 0;
+
+      for (let noteIndex = 0; noteIndex < notes.length; noteIndex++) {
+        const frequency = 440 * 2 ** ((notes[noteIndex] - 69) / 12);
+        const amplitude = noteIndex < 2 ? 0.15 : noteIndex < 5 ? 0.095 : 0.045;
+        value += amplitude * Math.sin(
+          2 * Math.PI * frequency * t + noteIndex * 0.47 + chordIndex * 0.19,
+        );
+        value += amplitude * 0.18 * Math.sin(
+          4 * Math.PI * frequency * t + noteIndex * 0.23,
+        );
+      }
+
+      const melodyStep = Math.floor(t * 2.2 + chordIndex) % melodyDegrees.length;
+      const melodyMidi = melodyMidiBase + scale[melodyDegrees[melodyStep]];
+      const melodyFrequency = 440 * 2 ** ((melodyMidi - 69) / 12);
+      value += 0.075 * Math.sin(2 * Math.PI * melodyFrequency * t);
+
+      const pulse = 0.9 + 0.1 * Math.sin(2 * Math.PI * 2.0 * t) ** 2;
+      const sample = value * fade * pulse * 0.38;
+      const position = chordStart + i;
+      left[position] = sample;
+      right[position] = sample * (
+        0.88 + 0.12 * Math.sin(2 * Math.PI * 0.17 * t + chordIndex * 0.2)
+      );
+    }
+
+    offset += chordLength;
+  }
+
+  return { left, right };
+}
+
 try {
   const source = await fs.readFile("src/audio/key.ts", "utf8");
   const javascript = ts.transpile(source, {
@@ -538,6 +640,58 @@ try {
     "G♭ major",
     "Expected G♭ major spelling",
   );
+
+
+  // Independent, functional-harmony corpus: each of the 24 keys is tested
+  // with authentic diatonic chord qualities, a raised minor dominant, bass,
+  // changing melody, varied chord lengths and stereo movement.
+  const functional24KeyResults = [];
+  for (const mode of ["major", "minor"]) {
+    for (let tonic = 0; tonic < 12; tonic++) {
+      const sampleRate = tonic % 2 ? 44100 : 48000;
+      const variant = (tonic + (mode === "minor" ? 1 : 0)) % 4;
+      const track = makeFunctionalProgression(
+        tonic,
+        mode,
+        sampleRate,
+        variant,
+      );
+      const mixed = addNoiseAndDrums(track, sampleRate, 0.018);
+      const result = detectKey(mixed.left, mixed.right, sampleRate);
+      const expected = expectedKey(tonic, mode);
+      assert.equal(
+        result.key,
+        expected,
+        "Functional progression " + (variant + 1) + " expected " +
+          expected + ", got " + result.key,
+      );
+      assert.equal(
+        result.camelot,
+        (mode === "major" ? camelotMajor : camelotMinor)[tonic] +
+          (mode === "major" ? "B" : "A"),
+        "Wrong Camelot value for functional " + expected,
+      );
+      functional24KeyResults.push(expected);
+    }
+  }
+
+  // Directly guard the easily-confused E-major/A-major pair with different
+  // functional progressions in both directions. The distinguishing D/D♯
+  // evidence and the B→E versus E→A tonic resolutions must both be retained.
+  for (const [tonic, variant, expected] of [
+    [4, 1, "E major"],
+    [9, 2, "A major"],
+    [4, 3, "E major"],
+    [9, 3, "A major"],
+  ]) {
+    const track = makeFunctionalProgression(tonic, "major", 48000, variant);
+    const result = detectKey(track.left, track.right, 48000);
+    assert.equal(
+      result.key,
+      expected,
+      "E/A major separation expected " + expected + ", got " + result.key,
+    );
+  }
 
   const sampleRate = 44100;
   const silence = new Float32Array(sampleRate * 4);
