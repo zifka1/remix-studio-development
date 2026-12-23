@@ -6,10 +6,19 @@ import ts from "typescript";
 import { pathToFileURL } from "node:url";
 
 const compiled = path.join(os.tmpdir(), "remix-key-" + process.pid + ".mjs");
-const noteNames = [
-  "C", "C♯", "D", "E♭", "E", "F",
-  "F♯", "G", "A♭", "A", "B♭", "B",
+const majorNoteNames = [
+  "C", "D♭", "D", "E♭", "E", "F",
+  "G♭", "G", "A♭", "A", "B♭", "B",
 ];
+const minorNoteNames = [
+  "C", "C♯", "D", "E♭", "E", "F",
+  "F♯", "G", "G♯", "A", "B♭", "B",
+];
+
+function expectedKey(tonic, mode) {
+  const names = mode === "major" ? majorNoteNames : minorNoteNames;
+  return names[tonic] + " " + mode;
+}
 
 const camelotMajor = [8, 3, 10, 5, 12, 7, 2, 9, 4, 11, 6, 1];
 const camelotMinor = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
@@ -276,6 +285,36 @@ function makeProgression(
   return { left, right };
 }
 
+function addNoiseAndDrums(track, sampleRate, amount = 0.045) {
+  const left = new Float32Array(track.left.length);
+  const right = new Float32Array(track.right.length);
+  let seed = 0x5eed1234;
+  const beatSeconds = 60 / 98;
+
+  function noise() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296 * 2 - 1;
+  }
+
+  for (let i = 0; i < left.length; i++) {
+    const time = i / sampleRate;
+    const beatPhase = time % beatSeconds;
+    const kickEnvelope = Math.exp(-beatPhase * 34);
+    const kick = 0.028 * kickEnvelope *
+      Math.sin(2 * Math.PI * (48 + 18 * Math.exp(-beatPhase * 50)) * beatPhase);
+    const hats = amount * 0.24 * noise();
+    const roomNoise = amount * 0.16 * noise();
+    const sample = track.left[i] + kick + hats + roomNoise;
+    left[i] = Math.max(-0.98, Math.min(0.98, sample));
+    right[i] = Math.max(
+      -0.98,
+      Math.min(0.98, track.right[i] + kick * 0.88 + amount * 0.3 * noise()),
+    );
+  }
+
+  return { left, right };
+}
+
 try {
   const source = await fs.readFile("src/audio/key.ts", "utf8");
   const javascript = ts.transpile(source, {
@@ -298,7 +337,7 @@ try {
         tonic === 3,
       );
       const result = detectKey(left, right, sampleRate);
-      const expected = noteNames[tonic] + " " + mode;
+      const expected = expectedKey(tonic, mode);
 
       assert.equal(
         result.key,
@@ -337,7 +376,7 @@ try {
       const sampleRate = tonic % 2 ? 44100 : 48000;
       const diverse = makeDiverseProgression(tonic, mode, sampleRate);
       const result = detectKey(diverse.left, diverse.right, sampleRate);
-      const expected = noteNames[tonic] + " " + mode;
+      const expected = expectedKey(tonic, mode);
       assert.equal(
         result.key,
         expected,
@@ -362,7 +401,7 @@ try {
         pedalOffset,
       );
       const result = detectKey(pedal.left, pedal.right, sampleRate);
-      const expected = noteNames[tonic] + " " + mode;
+      const expected = expectedKey(tonic, mode);
       assert.equal(
         result.key,
         expected,
@@ -458,6 +497,48 @@ try {
     "Expected dominant E♭ minor with short outro changes, got " + mixedResult.key,
   );
 
+  // Flat-key spelling and noisy-mix robustness. The pitch classes are
+  // enharmonic, so key naming follows conventional key-signature spellings.
+  const dbMajorNoisy = addNoiseAndDrums(
+    makeProgression(1, "major", 48000, 14, false, 0.32),
+    48000,
+  );
+  const dbMajorResult = detectKey(
+    dbMajorNoisy.left,
+    dbMajorNoisy.right,
+    48000,
+  );
+  assert.equal(
+    dbMajorResult.key,
+    "D♭ major",
+    "Expected D♭ major in a noisy mix, got " + dbMajorResult.key,
+  );
+  assert.equal(dbMajorResult.camelot, "3B");
+
+  const bbMinorNoisy = addNoiseAndDrums(
+    makeProgression(10, "minor", 44100, 14, false, -0.24),
+    44100,
+    0.055,
+  );
+  const bbMinorResult = detectKey(
+    bbMinorNoisy.left,
+    bbMinorNoisy.right,
+    44100,
+  );
+  assert.equal(
+    bbMinorResult.key,
+    "B♭ minor",
+    "Expected B♭ minor in a noisy mix, got " + bbMinorResult.key,
+  );
+  assert.equal(bbMinorResult.camelot, "3A");
+
+  const gbMajor = makeProgression(6, "major", 44100, 12);
+  assert.equal(
+    detectKey(gbMajor.left, gbMajor.right, 44100).key,
+    "G♭ major",
+    "Expected G♭ major spelling",
+  );
+
   const sampleRate = 44100;
   const silence = new Float32Array(sampleRate * 4);
   assert.equal(detectKey(silence, silence, sampleRate).key, "");
@@ -490,6 +571,9 @@ try {
     singleTone: "PASS",
     whiteNoise: "PASS",
     dominantKeyWithChanges: "PASS",
+    flatKeySpelling: "PASS",
+    noisyDbMajor: "PASS",
+    noisyBbMinor: "PASS",
   });
 } finally {
   await fs.rm(compiled, { force: true });
