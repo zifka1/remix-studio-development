@@ -495,6 +495,52 @@ export function detectBpm(
     });
   }
 
+  // Add explicit half/double-time hypotheses for every real peak. A beat
+  // subdivision is not guaranteed to form a separate local maximum in the
+  // autocorrelation curve, so relying only on local peaks can miss the true
+  // tactus (for example, returning 80 when the track is 160 BPM).
+  const observedPeaks = [...candidates];
+  for (const peak of observedPeaks) {
+    for (const bpm of [peak.bpm / 2, peak.bpm * 2]) {
+      if (bpm < MIN_BPM || bpm > MAX_BPM) continue;
+
+      const lag = (60 * frameRate) / bpm;
+      const position = lag - minLag;
+      if (position < 0 || position > combinedScores.length - 1) continue;
+
+      const lowerIndex = Math.floor(position);
+      const upperIndex = Math.min(combinedScores.length - 1, lowerIndex + 1);
+      const fraction = position - lowerIndex;
+      const current =
+        combinedScores[lowerIndex] * (1 - fraction) +
+        combinedScores[upperIndex] * fraction;
+      if (current < 0.025) continue;
+
+      let matchingWindows = 0;
+      let availableWindows = 0;
+      for (const segment of windows) {
+        if (segment.bestLag <= 0 || segment.bestScore < 0.055) continue;
+        const localBpm = (60 * frameRate) / segment.bestLag;
+        availableWindows++;
+        if (matchesTempoFamily(localBpm, bpm)) matchingWindows++;
+      }
+
+      const consensus = availableWindows > 0
+        ? matchingWindows / availableWindows
+        : 0;
+      const confidence = 0.82 * current + 0.18 * consensus * current;
+
+      candidates.push({
+        bpm,
+        confidence,
+        lag,
+        consensus,
+        gridScore: beatGridEvidence(features, lag, 0, frameCount),
+        rank: 0,
+      });
+    }
+  }
+
   if (!candidates.length) {
     return { bpm: 0, confidence: 0, candidates: [] as { bpm: number; confidence: number; score: number }[] };
   }
