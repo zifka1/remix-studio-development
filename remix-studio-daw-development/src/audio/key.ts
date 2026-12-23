@@ -1,14 +1,41 @@
 const FFT_SIZE = 16384;
 const HALF_SIZE = FFT_SIZE / 2;
-const MAX_FRAMES = 240;
+const MAX_FRAMES = 360;
 const MIN_DURATION_SECONDS = 5;
 const KEY_WINDOW_SECONDS = 12;
 const KEY_WINDOW_STEP_SECONDS = 6;
 
-const NOTE_NAMES = [
-  "C", "C♯", "D", "E♭", "E", "F",
-  "F♯", "G", "A♭", "A", "B♭", "B",
+// Pitch-class spelling is selected from conventional key signatures.
+// Audio determines the sounding pitch class; enharmonic notation itself is
+// not encoded in the waveform, so these are the least-accidental common forms.
+const MAJOR_NOTE_NAMES = [
+  "C", "D♭", "D", "E♭", "E", "F",
+  "G♭", "G", "A♭", "A", "B♭", "B",
 ];
+const MINOR_NOTE_NAMES = [
+  "C", "C♯", "D", "E♭", "E", "F",
+  "F♯", "G", "G♯", "A", "B♭", "B",
+];
+const NOTE_TO_PITCH_CLASS: Record<string, number> = {
+  C: 0, "B♯": 0, "D♭": 1, "C♯": 1,
+  D: 2, "E♭": 3, "D♯": 3,
+  E: 4, "F♭": 4, "E♯": 5, F: 5,
+  "G♭": 6, "F♯": 6, G: 7,
+  "A♭": 8, "G♯": 8, A: 9,
+  "B♭": 10, "A♯": 10, B: 11, "C♭": 11,
+};
+
+const KEY_NOTE_NAMES: Record<KeyMode, readonly string[]> = {
+  major: MAJOR_NOTE_NAMES,
+  minor: MINOR_NOTE_NAMES,
+};
+
+const SCALE_INTERVALS = {
+  major: [0, 2, 4, 5, 7, 9, 11],
+  naturalMinor: [0, 2, 3, 5, 7, 8, 10],
+  harmonicMinor: [0, 2, 3, 5, 7, 8, 11],
+  melodicMinor: [0, 2, 3, 5, 7, 9, 11],
+} as const;
 
 const PROFILES = {
   major: [
@@ -43,8 +70,8 @@ const CAMELOT_MINOR = [5, 12, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10];
 
 function getCamelotKey(key: string) {
   const [note, mode] = key.split(" ");
-  const tonic = NOTE_NAMES.indexOf(note);
-  if (tonic < 0 || (mode !== "major" && mode !== "minor")) return "";
+  const tonic = NOTE_TO_PITCH_CLASS[note];
+  if (tonic === undefined || (mode !== "major" && mode !== "minor")) return "";
   const number = mode === "major"
     ? CAMELOT_MAJOR[tonic]
     : CAMELOT_MINOR[tonic];
@@ -356,24 +383,52 @@ function createChromaFrames(
   const frames: KeyFrame[] = [];
 
   for (const spectrum of spectra) {
-    const chroma = new Float64Array(12);
+    const powerChroma = new Float64Array(12);
+    const magnitudeChroma = new Float64Array(12);
 
     for (let bin = 1; bin <= HALF_SIZE; bin++) {
       const energy = spectrum.power[bin];
       if (energy <= 0) continue;
 
+      // Keep both energy and amplitude views. Pure power weighting lets a
+      // single loud bass harmonic dominate; magnitude weighting compresses
+      // that dynamic range and gives quieter chord tones more influence.
+      const magnitude = Math.sqrt(energy);
       for (let pitchClass = 0; pitchClass < 12; pitchClass++) {
-        chroma[pitchClass] += weights[pitchClass][bin] * energy;
+        const weight = weights[pitchClass][bin];
+        powerChroma[pitchClass] += weight * energy;
+        magnitudeChroma[pitchClass] += weight * magnitude;
       }
     }
 
-    let normSquared = 0;
-    for (let pitch = 0; pitch < 12; pitch++)
-      normSquared += chroma[pitch] ** 2;
-    const norm = Math.sqrt(normSquared);
-    if (norm <= 1e-12) continue;
+    let powerNormSquared = 0;
+    let magnitudeNormSquared = 0;
+    for (let pitch = 0; pitch < 12; pitch++) {
+      powerNormSquared += powerChroma[pitch] ** 2;
+      magnitudeNormSquared += magnitudeChroma[pitch] ** 2;
+    }
+    const powerNorm = Math.sqrt(powerNormSquared);
+    const magnitudeNorm = Math.sqrt(magnitudeNormSquared);
+    if (powerNorm <= 1e-12 && magnitudeNorm <= 1e-12) continue;
 
-    for (let pitch = 0; pitch < 12; pitch++) chroma[pitch] /= norm;
+    const chroma = new Float64Array(12);
+    for (let pitch = 0; pitch < 12; pitch++) {
+      const powerValue = powerNorm > 1e-12
+        ? powerChroma[pitch] / powerNorm
+        : 0;
+      const magnitudeValue = magnitudeNorm > 1e-12
+        ? magnitudeChroma[pitch] / magnitudeNorm
+        : 0;
+      chroma[pitch] = 0.38 * powerValue + 0.62 * magnitudeValue;
+    }
+
+    let blendedNormSquared = 0;
+    for (let pitch = 0; pitch < 12; pitch++)
+      blendedNormSquared += chroma[pitch] ** 2;
+    const blendedNorm = Math.sqrt(blendedNormSquared);
+    if (blendedNorm <= 1e-12) continue;
+    for (let pitch = 0; pitch < 12; pitch++) chroma[pitch] /= blendedNorm;
+
     const bass = createBassChroma(spectrum.power, sampleRate, tuning);
     frames.push({
       time: spectrum.time,
@@ -469,6 +524,27 @@ function correlation(
   return energyChroma > 0 && energyProfile > 0
     ? dot / Math.sqrt(energyChroma * energyProfile)
     : 0;
+}
+
+/**
+ * Diatonic fit rewards notes that belong to the candidate scale while
+ * penalizing chromatic pitch classes. Minor keys are tested against natural,
+ * harmonic and melodic-minor forms so a raised leading tone does not make a
+ * minor track look like the dominant major key.
+ */
+function scaleCompatibility(
+  chroma: Float64Array,
+  tonic: number,
+  intervals: readonly number[],
+) {
+  const inScale = new Set(intervals.map((interval) => (tonic + interval) % 12));
+  let inside = 0;
+  let outside = 0;
+  for (let pitch = 0; pitch < 12; pitch++) {
+    if (inScale.has(pitch)) inside += chroma[pitch];
+    else outside += chroma[pitch];
+  }
+  return (inside - 0.9 * outside) / (inside + outside + 1e-9);
 }
 
 function chordSupport(frame: KeyFrame, root: number, thirdInterval: number) {
@@ -595,8 +671,43 @@ function scoreKeys(
       const minorThird = chroma[(tonic + 3) % 12];
       const thirdTotal = majorThird + minorThird + 1e-9;
       const majorMinorEvidence = (majorThird - minorThird) / thirdTotal;
-      const modeEvidence =
-        mode === "major" ? majorMinorEvidence : -majorMinorEvidence;
+      const leadingTone = chroma[(tonic + 11) % 12];
+      const subtonic = chroma[(tonic + 10) % 12];
+      const minorLeadingToneEvidence =
+        (leadingTone - 0.55 * subtonic) /
+        (leadingTone + subtonic + 1e-9);
+      const modeEvidence = mode === "major"
+        ? majorMinorEvidence
+        : 0.78 * -majorMinorEvidence +
+          0.22 * minorLeadingToneEvidence;
+
+      const majorScaleFit = scaleCompatibility(
+        chroma,
+        tonic,
+        SCALE_INTERVALS.major,
+      );
+      const naturalMinorFit = scaleCompatibility(
+        chroma,
+        tonic,
+        SCALE_INTERVALS.naturalMinor,
+      );
+      const harmonicMinorFit = scaleCompatibility(
+        chroma,
+        tonic,
+        SCALE_INTERVALS.harmonicMinor,
+      );
+      const melodicMinorFit = scaleCompatibility(
+        chroma,
+        tonic,
+        SCALE_INTERVALS.melodicMinor,
+      );
+      const scaleFit = mode === "major"
+        ? majorScaleFit
+        : Math.max(
+            naturalMinorFit,
+            0.88 * harmonicMinorFit,
+            0.84 * melodicMinorFit,
+          );
       const third = (tonic + (mode === "major" ? 4 : 3)) % 12;
       const fifth = (tonic + 7) % 12;
       const triadSupport =
@@ -662,17 +773,19 @@ function scoreKeys(
       // Blend global pitch-class statistics with actual chord/root behaviour.
       // No single pitch class or training example receives a special case.
       const score = (hasBassEvidence
-        ? 0.70 * profileScore +
+        ? 0.66 * profileScore +
           0.17 * modeEvidence +
-          0.06 * bassRoot +
+          0.05 * bassRoot +
           0.02 * rootProminence +
-          0.045 * triadSupport
-        : 0.72 * profileScore +
+          0.045 * triadSupport +
+          0.055 * scaleFit
+        : 0.68 * profileScore +
           0.23 * modeEvidence +
-          0.045 * triadSupport) + functionalEvidence;
+          0.045 * triadSupport +
+          0.045 * scaleFit) + functionalEvidence;
 
       candidates.push({
-        key: NOTE_NAMES[tonic] + " " + mode,
+        key: KEY_NOTE_NAMES[mode][tonic] + " " + mode,
         score,
         profile: profileScore,
         modeEvidence,
