@@ -657,13 +657,16 @@ try {
         variant,
       );
       const mixed = addNoiseAndDrums(track, sampleRate, 0.018);
-      const result = detectKey(mixed.left, mixed.right, sampleRate);
+      const result = detectKey(mixed.left, mixed.right, sampleRate, {
+        includeDiagnostics: true,
+      });
       const expected = expectedKey(tonic, mode);
       assert.equal(
         result.key,
         expected,
         "Functional progression " + (variant + 1) + " expected " +
-          expected + ", got " + result.key,
+          expected + ", got " + result.key + "; candidates=" +
+          JSON.stringify(result.diagnostics),
       );
       assert.equal(
         result.camelot,
@@ -685,11 +688,14 @@ try {
     [9, 3, "A major"],
   ]) {
     const track = makeFunctionalProgression(tonic, "major", 48000, variant);
-    const result = detectKey(track.left, track.right, 48000);
+    const result = detectKey(track.left, track.right, 48000, {
+      includeDiagnostics: true,
+    });
     assert.equal(
       result.key,
       expected,
-      "E/A major separation expected " + expected + ", got " + result.key,
+      "E/A major separation expected " + expected + ", got " + result.key +
+        "; candidates=" + JSON.stringify(result.diagnostics),
     );
   }
 
