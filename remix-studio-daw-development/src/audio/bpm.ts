@@ -178,6 +178,8 @@ function beatGridEvidence(
 
   for (let phase = 0; phase < phaseCount; phase++) {
     let sum = 0;
+    let lowEven = 0;
+    let lowOdd = 0;
 
     for (
       let beatIndex = 0, beatPosition = start + phase;
@@ -186,6 +188,7 @@ function beatGridEvidence(
     ) {
       const beat = Math.round(beatPosition);
       let pulse = 0;
+      let lowPulse = 0;
 
       for (let offset = -tolerance; offset <= tolerance; offset++) {
         const frame = beat + offset;
@@ -196,15 +199,27 @@ function beatGridEvidence(
           value += features[feature][frame] * weights[feature];
         }
         pulse = Math.max(pulse, value);
+        lowPulse = Math.max(lowPulse, features[1][frame]);
       }
 
       sum += pulse;
+      if (beatIndex % 2 === 0) lowEven += lowPulse;
+      else lowOdd += lowPulse;
     }
 
-    if (sum > best) best = sum;
+    // A false double-time grid often alternates between strong on-beat kicks
+    // and weak offbeat events. Penalize that alternation using low-band energy
+    // only, so an ordinary snare backbeat does not distort the pulse measure.
+    const lowTotal = lowEven + lowOdd;
+    const alternation = lowTotal > 1e-12
+      ? Math.abs(lowEven - lowOdd) / lowTotal
+      : 0;
+    const regularized = (sum / frameCount) * (1 - 0.72 * alternation);
+
+    if (regularized > best) best = regularized;
   }
 
-  return best / frameCount;
+  return best;
 }
 
 function matchesTempoFamily(localBpm: number, candidateBpm: number) {
