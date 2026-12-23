@@ -757,14 +757,18 @@ function scoreKeys(
 
       // Reward the candidate's own V-to-I / V-to-i movement. Penalize a
       // cadence that instead supports its related key or a dominant major chord.
-      const relatedMinorTonic = (tonic + 5) % 12;
-      const relatedMajorTonic = (tonic + 3) % 12;
+      // A major key's relative minor is a minor third below (+9 pitch
+      // classes), while a minor key's relative major is a minor third above
+      // (+3). Using +5 here incorrectly compared each major candidate with
+      // its subdominant minor and biased the functional-cadence penalty.
+      const relativeMinorTonic = (tonic + 9) % 12;
+      const relativeMajorTonic = (tonic + 3) % 12;
       const ownCadence = mode === "major"
         ? cadenceByMajorTonic[tonic]
         : cadenceByMinorTonic[tonic];
       const competingCadence = mode === "major"
-        ? cadenceByMinorTonic[relatedMinorTonic]
-        : cadenceByMajorTonic[relatedMajorTonic];
+        ? cadenceByMinorTonic[relativeMinorTonic]
+        : cadenceByMajorTonic[relativeMajorTonic];
       const functionalEvidence =
         0.11 * ownCadence -
         0.11 * competingCadence +
